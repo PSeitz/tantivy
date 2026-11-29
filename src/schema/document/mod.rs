@@ -195,8 +195,9 @@ use super::*;
 /// - A JSON array of scalar leaves emits `PathItem::Array(len)` followed by `len`
 ///   `PathItem::Leaf` items for the same `path_id`, preserving the distinction between a
 ///   single-element array `["a"]` and a scalar `"a"` as well as empty arrays `[]`.
-/// - Documents containing empty objects (`{}`) or nested arrays of objects/arrays return
-///   `false` from [`Document::for_each_stored_path`] so callers fall back to
+/// - An empty JSON object `{}` emits `PathItem::EmptyObject` for its `path_id`.
+/// - Documents containing nested arrays of objects/arrays return `false` from
+///   [`Document::for_each_stored_path`] so callers fall back to
 ///   [`Document::iter_fields_and_values`].
 #[derive(Debug)]
 pub enum PathItem<'a> {
@@ -205,6 +206,8 @@ pub enum PathItem<'a> {
     /// Header for a JSON array of `usize` leaf elements emitted immediately after this item
     /// for the same `path_id`.
     Array(usize),
+    /// An empty JSON object `{}` at the current flattened path.
+    EmptyObject,
 }
 
 /// The core trait representing a document within the index.
