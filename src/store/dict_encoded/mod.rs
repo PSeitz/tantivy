@@ -610,4 +610,187 @@ mod tests {
         assert!(!seen_ids.contains(&5));
         assert!(!seen_ids.contains(&42));
     }
+
+    #[test]
+    fn test_dict_encoded_same_shape_direct_and_rollback() {
+        let mut builder = Schema::builder();
+        let f_service = builder.add_text_field("service", STRING | STORED);
+        let f_body = builder.add_text_field("body", TEXT | STORED);
+        let f_extra = builder.add_text_field("extra", STRING | STORED);
+        let f_dyn = builder.add_json_field("_dynamic", STORED);
+        let schema = builder.build();
+
+        let make_path = |segs: &[&str]| {
+            let mut out = Vec::new();
+            for s in segs {
+                encode_path_segment(&mut out, s);
+            }
+            out
+        };
+        let paths = vec![
+            make_path(&["service"]),           // 0
+            make_path(&["body"]),              // 1
+            make_path(&["extra"]),             // 2
+            make_path(&["_dynamic", "scope"]), // 3
+            make_path(&["_dynamic", "tags"]),  // 4
+        ];
+
+        struct DirectDoc {
+            paths: Vec<Vec<u8>>,
+            fields: Vec<(Field, OwnedValue)>,
+            items: Vec<(u32, DirectItem)>,
+            fallback_after: Option<usize>,
+        }
+
+        enum DirectItem {
+            Str(String),
+            EmptyObj,
+            Array(Vec<String>),
+        }
+
+        impl Document for DirectDoc {
+            type Value<'a> = &'a OwnedValue;
+            type FieldsValuesIter<'a> = std::iter::Map<
+                std::slice::Iter<'a, (Field, OwnedValue)>,
+                fn(&'a (Field, OwnedValue)) -> (Field, &'a OwnedValue),
+            >;
+
+            const FIELDS_SORTED: bool = true;
+
+            fn iter_fields_and_values(&self) -> Self::FieldsValuesIter<'_> {
+                self.fields.iter().map(|(f, v)| (*f, v))
+            }
+
+            fn resolve_stored_path(&self, path_id: u32) -> Option<&[u8]> {
+                self.paths.get(path_id as usize).map(Vec::as_slice)
+            }
+
+            fn for_each_stored_path(
+                &self,
+                _schema: &Schema,
+                emit: &mut impl FnMut(u32, PathItem<'_>),
+            ) -> bool {
+                for (idx, (path_id, item)) in self.items.iter().enumerate() {
+                    if self.fallback_after == Some(idx) {
+                        return false;
+                    }
+                    match item {
+                        DirectItem::Str(s) => {
+                            emit(*path_id, PathItem::Leaf(ReferenceValueLeaf::Str(s)))
+                        }
+                        DirectItem::EmptyObj => emit(*path_id, PathItem::EmptyObject),
+                        DirectItem::Array(elems) => {
+                            emit(*path_id, PathItem::Array(elems.len()));
+                            for elem in elems {
+                                emit(*path_id, PathItem::Leaf(ReferenceValueLeaf::Str(elem)));
+                            }
+                        }
+                    }
+                }
+                true
+            }
+        }
+
+        let mut docs = Vec::new();
+        let mut expected = Vec::new();
+        // 150 docs crossing HIGH_CARD_CHECK_THRESHOLD (64) on `body`, with shape transitions
+        // (shorter, longer, duplicate multi-value, non-empty array, mid-doc fallback).
+        for i in 0..150usize {
+            let service = format!("svc-{}", i % 3);
+            let body = format!("unique-body-message-{i:04}");
+            let mut exp = TantivyDocument::default();
+            exp.add_text(f_service, &service);
+            exp.add_text(f_body, &body);
+
+            let mut fields = vec![
+                (f_service, OwnedValue::Str(service.clone())),
+                (f_body, OwnedValue::Str(body.clone())),
+            ];
+            let mut items = vec![(0, DirectItem::Str(service)), (1, DirectItem::Str(body))];
+            let mut fallback_after = None;
+
+            match i {
+                // Shorter than previous shape (missing `_dynamic.scope`).
+                10 | 80 => {}
+                // Longer than previous shape (adds `extra`).
+                11 | 81 => {
+                    exp.add_text(f_extra, "ex");
+                    fields.push((f_extra, OwnedValue::Str("ex".to_string())));
+                    items.push((2, DirectItem::Str("ex".to_string())));
+                    let dyn_val = OwnedValue::from(json!({ "scope": {} }));
+                    exp.add_field_value(f_dyn, &dyn_val);
+                    fields.push((f_dyn, dyn_val));
+                    items.push((3, DirectItem::EmptyObj));
+                }
+                // Multi-value duplicate column on `extra`.
+                12 | 82 => {
+                    exp.add_text(f_extra, "a");
+                    exp.add_text(f_extra, "b");
+                    fields.push((f_extra, OwnedValue::Str("a".to_string())));
+                    fields.push((f_extra, OwnedValue::Str("b".to_string())));
+                    items.push((2, DirectItem::Str("a".to_string())));
+                    items.push((2, DirectItem::Str("b".to_string())));
+                }
+                // Non-empty array aborts direct mode after matching prefix.
+                13 | 83 => {
+                    let dyn_val = OwnedValue::from(json!({ "scope": {}, "tags": ["t1", "t2"] }));
+                    exp.add_field_value(f_dyn, &dyn_val);
+                    fields.push((f_dyn, dyn_val));
+                    items.push((3, DirectItem::EmptyObj));
+                    items.push((4, DirectItem::Array(vec!["t1".into(), "t2".into()])));
+                }
+                // Mid-doc fallback after matching columns 0 and 1 (tests high-card rollback!).
+                14 | 84 => {
+                    let dyn_val = OwnedValue::from(json!({ "scope": {} }));
+                    exp.add_field_value(f_dyn, &dyn_val);
+                    fields.push((f_dyn, dyn_val));
+                    items.push((3, DirectItem::EmptyObj));
+                    fallback_after = Some(2);
+                }
+                // Default same-shape docs hitting the direct streaming path.
+                _ => {
+                    let dyn_val = OwnedValue::from(json!({ "scope": {} }));
+                    exp.add_field_value(f_dyn, &dyn_val);
+                    fields.push((f_dyn, dyn_val));
+                    items.push((3, DirectItem::EmptyObj));
+                }
+            }
+            docs.push(DirectDoc {
+                paths: paths.clone(),
+                fields,
+                items,
+                fallback_after,
+            });
+            expected.push(exp);
+        }
+
+        // Large block size so all 150 docs stay in ONE block and cross the high-card threshold.
+        let settings = IndexSettings {
+            docstore_version: DocStoreVersion::DictEncoded,
+            docstore_blocksize: 256 * 1024,
+            ..Default::default()
+        };
+        let index = Index::builder()
+            .schema(schema.clone())
+            .settings(settings)
+            .create_in_ram()
+            .unwrap();
+        let mut writer = crate::SingleSegmentIndexWriter::new(index, 15_000_000).unwrap();
+        for doc in docs {
+            writer.add_document(doc).unwrap();
+        }
+        let index = writer.finalize().unwrap();
+        let reader = index.reader().unwrap();
+        let searcher = reader.searcher();
+        let seg_reader = &searcher.segment_readers()[0];
+        let store = seg_reader.get_store_reader(4).unwrap();
+        for (doc_id, exp) in expected.iter().enumerate() {
+            let actual: TantivyDocument = store.get(doc_id as u32).unwrap();
+            assert_eq!(
+                actual.to_json(&schema),
+                exp.to_json(&schema),
+                "doc_id={doc_id}"
+            );
+        }
+    }
 }
