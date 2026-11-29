@@ -250,11 +250,24 @@ pub struct IndexSettings {
     #[serde(default = "default_docstore_blocksize")]
     /// The size of each block that will be compressed and written to disk
     pub docstore_blocksize: usize,
+    /// The doc store format version used when writing new segments.
+    /// Defaults to [`DocStoreVersion::V2`].
+    #[serde(default = "default_docstore_version")]
+    #[serde(skip_serializing_if = "is_default_docstore_version")]
+    pub docstore_version: crate::store::DocStoreVersion,
 }
 
 /// Must be a function to be compatible with serde defaults
 fn default_docstore_blocksize() -> usize {
     16_384
+}
+
+fn default_docstore_version() -> crate::store::DocStoreVersion {
+    crate::store::DocStoreVersion::V2
+}
+
+fn is_default_docstore_version(version: &crate::store::DocStoreVersion) -> bool {
+    *version == crate::store::DocStoreVersion::V2
 }
 
 impl Default for IndexSettings {
@@ -265,6 +278,7 @@ impl Default for IndexSettings {
             docstore_compression: Compressor::default(),
             docstore_blocksize: default_docstore_blocksize(),
             docstore_compress_dedicated_thread: true,
+            docstore_version: default_docstore_version(),
         }
     }
 }
@@ -592,6 +606,7 @@ mod tests {
                 }),
                 docstore_blocksize: 1_000_000,
                 docstore_compress_dedicated_thread: true,
+                docstore_version: crate::store::DocStoreVersion::V2,
             },
             persisted_custom_extensions: Vec::new(),
             segments: Vec::new(),
@@ -660,7 +675,8 @@ mod tests {
                 manual_doc_id_mapping: false,
                 docstore_compression: Compressor::default(),
                 docstore_compress_dedicated_thread: true,
-                docstore_blocksize: 16_384
+                docstore_blocksize: 16_384,
+                docstore_version: crate::store::DocStoreVersion::V2,
             }
         );
         {
