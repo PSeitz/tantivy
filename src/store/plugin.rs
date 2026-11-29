@@ -12,10 +12,10 @@ use crate::directory::Directory;
 use crate::index::{SegmentComponent, SegmentReader};
 use crate::indexer::doc_id_mapping::DocIdMapping;
 use crate::plugin::{PluginMergeContext, PluginWriter, PluginWriterContext, SegmentPlugin};
-use crate::schema::document::Document;
+use crate::schema::document::{Document, TantivyDocument};
 use crate::schema::Schema;
 use crate::space_usage::{ComponentSpaceUsage, STORE};
-use crate::store::{StoreReader, StoreWriter};
+use crate::store::{DocStoreVersion, StoreReader, StoreWriter};
 use crate::Segment;
 
 /// Built-in segment plugin that stores and merges stored documents.
@@ -37,12 +37,15 @@ impl SegmentPlugin for StorePlugin {
         let path = ctx.target_segment.relative_path(SegmentComponent::Store);
         let store_write = ctx.target_segment.index().directory().open_write(&path)?;
         let settings = ctx.settings;
-        let mut store_writer = StoreWriter::new(
+        let schema = ctx.target_segment.schema();
+        let mut store_writer = StoreWriter::new_with_version(
             store_write,
             settings.docstore_compression,
             settings.docstore_blocksize,
             settings.docstore_compress_dedicated_thread,
+            settings.docstore_version,
         )?;
+        let is_dict_encoded = settings.docstore_version == DocStoreVersion::DictEncoded;
 
         if !ctx.doc_id_mapping.is_trivial() {
             debug!("non-trivial-doc-id-mapping");
@@ -53,23 +56,45 @@ impl SegmentPlugin for StorePlugin {
                 .map(|reader| reader.get_store_reader(50))
                 .collect::<Result<_, _>>()?;
 
-            let mut document_iterators: Vec<_> = store_readers
-                .iter()
-                .enumerate()
-                .map(|(i, store)| store.iter_raw(ctx.readers[i].alive_bitset()))
-                .collect();
+            if is_dict_encoded {
+                let mut document_iterators: Vec<_> = store_readers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, store)| store.iter::<TantivyDocument>(ctx.readers[i].alive_bitset()))
+                    .collect();
 
-            for old_doc_addr in ctx.doc_id_mapping.iter_old_doc_addrs() {
-                let doc_bytes_it = &mut document_iterators[old_doc_addr.segment_ord as usize];
-                if let Some(doc_bytes_res) = doc_bytes_it.next() {
-                    let doc_bytes = doc_bytes_res?;
-                    store_writer.store_bytes(&doc_bytes)?;
-                } else {
-                    return Err(crate::error::DataCorruption::comment_only(format!(
-                        "unexpected missing document in docstore on merge, doc address \
-                         {old_doc_addr:?}",
-                    ))
-                    .into());
+                for old_doc_addr in ctx.doc_id_mapping.iter_old_doc_addrs() {
+                    let doc_it = &mut document_iterators[old_doc_addr.segment_ord as usize];
+                    if let Some(doc_res) = doc_it.next() {
+                        let doc = doc_res?;
+                        store_writer.store(&doc, &schema)?;
+                    } else {
+                        return Err(crate::error::DataCorruption::comment_only(format!(
+                            "unexpected missing document in docstore on merge, doc address \
+                             {old_doc_addr:?}",
+                        ))
+                        .into());
+                    }
+                }
+            } else {
+                let mut document_iterators: Vec<_> = store_readers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, store)| store.iter_raw(ctx.readers[i].alive_bitset()))
+                    .collect();
+
+                for old_doc_addr in ctx.doc_id_mapping.iter_old_doc_addrs() {
+                    let doc_bytes_it = &mut document_iterators[old_doc_addr.segment_ord as usize];
+                    if let Some(doc_bytes_res) = doc_bytes_it.next() {
+                        let doc_bytes = doc_bytes_res?;
+                        store_writer.store_bytes(&doc_bytes)?;
+                    } else {
+                        return Err(crate::error::DataCorruption::comment_only(format!(
+                            "unexpected missing document in docstore on merge, doc address \
+                             {old_doc_addr:?}",
+                        ))
+                        .into());
+                    }
                 }
             }
         } else {
@@ -82,10 +107,18 @@ impl SegmentPlugin for StorePlugin {
                     // we start stacking. In the worst case 2/7 of the blocks would be very small.
                     || store_reader.block_checkpoints().take(7).count() < 6
                     || store_reader.decompressor() != store_writer.compressor().into()
+                    || store_reader.doc_store_version() != store_writer.doc_store_version()
                 {
-                    for doc_bytes_res in store_reader.iter_raw(reader.alive_bitset()) {
-                        let doc_bytes = doc_bytes_res?;
-                        store_writer.store_bytes(&doc_bytes)?;
+                    if is_dict_encoded {
+                        for doc_res in store_reader.iter::<TantivyDocument>(reader.alive_bitset()) {
+                            let doc = doc_res?;
+                            store_writer.store(&doc, &schema)?;
+                        }
+                    } else {
+                        for doc_bytes_res in store_reader.iter_raw(reader.alive_bitset()) {
+                            let doc_bytes = doc_bytes_res?;
+                            store_writer.store_bytes(&doc_bytes)?;
+                        }
                     }
                 } else {
                     store_writer.stack(store_reader)?;
@@ -135,11 +168,12 @@ impl StorePluginWriter {
         } else {
             let path = ctx.segment.relative_path(SegmentComponent::Store);
             let store_write = directory.open_write(&path)?;
-            StoreWriter::new(
+            StoreWriter::new_with_version(
                 store_write,
                 settings.docstore_compression,
                 settings.docstore_blocksize,
                 settings.docstore_compress_dedicated_thread,
+                settings.docstore_version,
             )?
         };
 
@@ -190,12 +224,14 @@ impl PluginWriter for StorePluginWriter {
 
                 // Open the final store writer
                 let settings = segment.index().settings().clone();
+                let schema = segment.schema();
                 let store_write = segment.open_write(SegmentComponent::Store)?;
-                let mut store_writer = StoreWriter::new(
+                let mut store_writer = StoreWriter::new_with_version(
                     store_write,
                     settings.docstore_compression,
                     settings.docstore_blocksize,
                     settings.docstore_compress_dedicated_thread,
+                    settings.docstore_version,
                 )
                 .map_err(|e| crate::TantivyError::InternalError(e.to_string()))?;
 
@@ -205,11 +241,20 @@ impl PluginWriter for StorePluginWriter {
                     1, /* The docstore is configured to have one doc per block, and each doc is
                         * accessed only once: we don't need caching. */
                 )?;
-                for old_doc_id in doc_id_map.iter_old_doc_ids() {
-                    let doc_bytes = store_read.get_document_bytes(old_doc_id)?;
-                    store_writer
-                        .store_bytes(&doc_bytes)
-                        .map_err(|e| crate::TantivyError::InternalError(e.to_string()))?;
+                if settings.docstore_version == DocStoreVersion::DictEncoded {
+                    for old_doc_id in doc_id_map.iter_old_doc_ids() {
+                        let doc: TantivyDocument = store_read.get(old_doc_id)?;
+                        store_writer
+                            .store(&doc, &schema)
+                            .map_err(|e| crate::TantivyError::InternalError(e.to_string()))?;
+                    }
+                } else {
+                    for old_doc_id in doc_id_map.iter_old_doc_ids() {
+                        let doc_bytes = store_read.get_document_bytes(old_doc_id)?;
+                        store_writer
+                            .store_bytes(&doc_bytes)
+                            .map_err(|e| crate::TantivyError::InternalError(e.to_string()))?;
+                    }
                 }
 
                 // Replace the writer with the final store writer
