@@ -403,6 +403,7 @@ mod tests {
         let f_service = builder.add_text_field("service", STRING | STORED);
         let f_body = builder.add_text_field("body", TEXT | STORED);
         let f_dynamic = builder.add_json_field("_dynamic", STORED);
+        let f_empty = builder.add_json_field("empty_json", STORED);
         let schema = builder.build();
 
         struct FastDoc {
@@ -443,11 +444,13 @@ mod tests {
                     return false;
                 }
                 f(1, PathItem::Leaf(ReferenceValueLeaf::Str(&self.body)));
+                f(4, PathItem::EmptyObject);
                 f(2, PathItem::Leaf(ReferenceValueLeaf::Str(&self.pod)));
                 f(3, PathItem::Array(self.tags.len()));
                 for tag in &self.tags {
                     f(3, PathItem::Leaf(ReferenceValueLeaf::Str(tag)));
                 }
+                f(5, PathItem::EmptyObject);
                 true
             }
         }
@@ -463,7 +466,12 @@ mod tests {
         let mut p3 = Vec::new();
         encode_path_segment(&mut p3, "_dynamic");
         encode_path_segment(&mut p3, "tags");
-        let paths = vec![p0, p1, p2, p3];
+        let mut p4 = Vec::new();
+        encode_path_segment(&mut p4, "_dynamic");
+        encode_path_segment(&mut p4, "ScopeAttributes");
+        let mut p5 = Vec::new();
+        encode_path_segment(&mut p5, "empty_json");
+        let paths = vec![p0, p1, p2, p3, p4, p5];
 
         let mut fast_docs = Vec::new();
         let mut expected_docs = Vec::new();
@@ -485,14 +493,18 @@ mod tests {
             let dyn_obj = json!({
                 "attrs": { "pod": pod },
                 "tags": tags,
+                "ScopeAttributes": {},
             });
             let dyn_val = OwnedValue::from(dyn_obj);
+            let empty_val = OwnedValue::from(json!({}));
             expected.add_field_value(f_dynamic, &dyn_val);
+            expected.add_field_value(f_empty, &empty_val);
 
             let fields = vec![
                 (f_service, OwnedValue::Str(service.clone())),
                 (f_body, OwnedValue::Str(body.clone())),
                 (f_dynamic, dyn_val),
+                (f_empty, empty_val),
             ];
             fast_docs.push(FastDoc {
                 paths: paths.clone(),

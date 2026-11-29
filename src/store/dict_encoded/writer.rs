@@ -393,23 +393,22 @@ impl DictEncodedBlockBuilder {
 
     #[inline]
     fn intern_path_bytes(&mut self, bytes: &[u8]) -> u32 {
-        let hash = SliceTable::hash_bytes(bytes);
-        if let Some(id) = self.path_lookup.find(hash, bytes, |id| {
-            &self.path_bytes[self.paths[id as usize].clone()]
-        }) {
-            return id;
-        }
-        let id = self.paths.len() as u32;
-        let start = self.path_bytes.len();
-        self.path_bytes.extend_from_slice(bytes);
-        let end = self.path_bytes.len();
-        self.paths.push(start..end);
-        let paths = &self.paths;
-        let path_bytes = &self.path_bytes;
-        self.path_lookup.insert(hash, id, |entry_id| {
-            SliceTable::hash_bytes(&path_bytes[paths[entry_id as usize].clone()])
-        });
-        id
+        intern_path_bytes_into(
+            bytes,
+            &mut self.paths,
+            &mut self.path_bytes,
+            &mut self.path_lookup,
+        )
+    }
+
+    #[inline]
+    fn intern_path_scratch(&mut self) -> u32 {
+        intern_path_bytes_into(
+            &self.path_scratch,
+            &mut self.paths,
+            &mut self.path_bytes,
+            &mut self.path_lookup,
+        )
     }
 
     #[inline]
@@ -452,6 +451,16 @@ impl DictEncodedBlockBuilder {
                 }
             };
             match item {
+                PathItem::EmptyObject => {
+                    let val_idx = match self.push_empty_object_bytes() {
+                        Ok(idx) => idx,
+                        Err(err) => {
+                            error = Some(err);
+                            return;
+                        }
+                    };
+                    self.push_pending_scalar(col_id, val_idx, D::FIELDS_SORTED);
+                }
                 PathItem::Array(len) => {
                     if len == 0 {
                         // Empty JSON array `[]`: store as single ARRAY_CODE + VInt(0).
@@ -462,7 +471,7 @@ impl DictEncodedBlockBuilder {
                                 return;
                             }
                         };
-                        self.push_pending_scalar(col_id, val_idx);
+                        self.push_pending_scalar(col_id, val_idx, D::FIELDS_SORTED);
                     } else {
                         let col_idx = self.pending_cols.len();
                         self.pending_cols.push(PendingCol {
@@ -487,7 +496,7 @@ impl DictEncodedBlockBuilder {
                         self.pending_cols[array_col_idx].val_indices.push(val_idx);
                         array_remaining -= 1;
                     } else {
-                        self.push_pending_scalar(col_id, val_idx);
+                        self.push_pending_scalar(col_id, val_idx, D::FIELDS_SORTED);
                     }
                 }
             }
@@ -535,44 +544,48 @@ impl DictEncodedBlockBuilder {
             let ref_val = value.as_value();
             match ref_val {
                 ReferenceValue::Object(obj) if field_count == 1 && obj.len() > 0 => {
-                    self.collect_object::<D::Value<'_>>(obj)?;
+                    self.collect_object::<D::Value<'_>>(obj, D::FIELDS_SORTED)?;
                 }
                 ReferenceValue::Leaf(leaf) => {
-                    let col_id = self.intern_path_bytes(&self.path_scratch.clone());
+                    let col_id = self.intern_path_scratch();
                     let val_idx = self.push_leaf_bytes(leaf, true)?;
-                    self.push_pending_scalar(col_id, val_idx);
+                    self.push_pending_scalar(col_id, val_idx, D::FIELDS_SORTED);
                 }
                 other => {
-                    let col_id = self.intern_path_bytes(&self.path_scratch.clone());
+                    let col_id = self.intern_path_scratch();
                     let val_idx = self.push_ref_value_bytes(other)?;
-                    self.push_pending_scalar(col_id, val_idx);
+                    self.push_pending_scalar(col_id, val_idx, D::FIELDS_SORTED);
                 }
             }
         }
         Ok(())
     }
 
-    fn collect_object<'a, V: Value<'a>>(&mut self, obj: V::ObjectIter) -> io::Result<()> {
+    fn collect_object<'a, V: Value<'a>>(
+        &mut self,
+        obj: V::ObjectIter,
+        fields_sorted: bool,
+    ) -> io::Result<()> {
         let base_len = self.path_scratch.len();
         for (key, value) in obj {
             self.path_scratch.truncate(base_len);
             encode_path_segment(&mut self.path_scratch, key);
             match value.as_value() {
                 ReferenceValue::Object(child_obj) if child_obj.len() > 0 => {
-                    self.collect_object::<V>(child_obj)?;
+                    self.collect_object::<V>(child_obj, fields_sorted)?;
                 }
                 ReferenceValue::Array(arr) => {
-                    self.collect_nested_array::<V>(arr)?;
+                    self.collect_nested_array::<V>(arr, fields_sorted)?;
                 }
                 ReferenceValue::Leaf(leaf) => {
-                    let col_id = self.intern_path_bytes(&self.path_scratch.clone());
+                    let col_id = self.intern_path_scratch();
                     let val_idx = self.push_leaf_bytes(leaf, false)?;
-                    self.push_pending_scalar(col_id, val_idx);
+                    self.push_pending_scalar(col_id, val_idx, fields_sorted);
                 }
                 empty_obj => {
-                    let col_id = self.intern_path_bytes(&self.path_scratch.clone());
+                    let col_id = self.intern_path_scratch();
                     let val_idx = self.push_ref_value_bytes(empty_obj)?;
-                    self.push_pending_scalar(col_id, val_idx);
+                    self.push_pending_scalar(col_id, val_idx, fields_sorted);
                 }
             }
         }
@@ -580,12 +593,16 @@ impl DictEncodedBlockBuilder {
         Ok(())
     }
 
-    fn collect_nested_array<'a, V: Value<'a>>(&mut self, arr: V::ArrayIter) -> io::Result<()> {
-        let col_id = self.intern_path_bytes(&self.path_scratch.clone());
+    fn collect_nested_array<'a, V: Value<'a>>(
+        &mut self,
+        arr: V::ArrayIter,
+        fields_sorted: bool,
+    ) -> io::Result<()> {
+        let col_id = self.intern_path_scratch();
         let len = arr.len();
         if len == 0 {
             let val_idx = self.push_empty_array_bytes()?;
-            self.push_pending_scalar(col_id, val_idx);
+            self.push_pending_scalar(col_id, val_idx, fields_sorted);
             return Ok(());
         }
 
@@ -632,7 +649,7 @@ impl DictEncodedBlockBuilder {
             let end = self.pending_val_bytes.len() as u32;
             let val_idx = self.pending_val_ranges.len() as u32;
             self.pending_val_ranges.push((start, end));
-            self.push_pending_scalar(col_id, val_idx);
+            self.push_pending_scalar(col_id, val_idx, fields_sorted);
         }
         Ok(())
     }
@@ -641,6 +658,17 @@ impl DictEncodedBlockBuilder {
     fn push_empty_array_bytes(&mut self) -> io::Result<u32> {
         let start = self.pending_val_bytes.len() as u32;
         self.pending_val_bytes.push(type_codes::ARRAY_CODE);
+        VInt(0).serialize(&mut self.pending_val_bytes)?;
+        let end = self.pending_val_bytes.len() as u32;
+        let val_idx = self.pending_val_ranges.len() as u32;
+        self.pending_val_ranges.push((start, end));
+        Ok(val_idx)
+    }
+
+    #[inline]
+    fn push_empty_object_bytes(&mut self) -> io::Result<u32> {
+        let start = self.pending_val_bytes.len() as u32;
+        self.pending_val_bytes.push(type_codes::OBJECT_CODE);
         VInt(0).serialize(&mut self.pending_val_bytes)?;
         let end = self.pending_val_bytes.len() as u32;
         let val_idx = self.pending_val_ranges.len() as u32;
@@ -687,7 +715,7 @@ impl DictEncodedBlockBuilder {
     }
 
     #[inline]
-    fn push_pending_scalar(&mut self, col_id: u32, val_idx: u32) {
+    fn push_pending_scalar(&mut self, col_id: u32, val_idx: u32, fields_sorted: bool) {
         // Fast check for consecutive multi-value field (always true when fields are sorted).
         if let Some(last) = self.pending_cols.last_mut() {
             if last.col_id == col_id {
@@ -696,15 +724,17 @@ impl DictEncodedBlockBuilder {
                 return;
             }
         }
-        // Check non-consecutive duplicate col_id (unsorted multi-value fields).
-        if let Some(existing) = self
-            .pending_cols
-            .iter_mut()
-            .find(|col| col.col_id == col_id)
-        {
-            existing.val_indices.push(val_idx);
-            existing.count_tag = existing.val_indices.len() as u32;
-            return;
+        // Check non-consecutive duplicate col_id only when fields are not guaranteed sorted.
+        if !fields_sorted {
+            if let Some(existing) = self
+                .pending_cols
+                .iter_mut()
+                .find(|col| col.col_id == col_id)
+            {
+                existing.val_indices.push(val_idx);
+                existing.count_tag = existing.val_indices.len() as u32;
+                return;
+            }
         }
         let mut val_indices = SmallVec::new();
         val_indices.push(val_idx);
@@ -842,4 +872,26 @@ pub(crate) fn compress_dict_block(
     }
 
     Ok(())
+}
+
+#[inline]
+fn intern_path_bytes_into(
+    bytes: &[u8],
+    paths: &mut Vec<Range<usize>>,
+    path_bytes: &mut Vec<u8>,
+    path_lookup: &mut SliceTable,
+) -> u32 {
+    let hash = SliceTable::hash_bytes(bytes);
+    if let Some(id) = path_lookup.find(hash, bytes, |id| &path_bytes[paths[id as usize].clone()]) {
+        return id;
+    }
+    let id = paths.len() as u32;
+    let start = path_bytes.len();
+    path_bytes.extend_from_slice(bytes);
+    let end = path_bytes.len();
+    paths.push(start..end);
+    path_lookup.insert(hash, id, |entry_id| {
+        SliceTable::hash_bytes(&path_bytes[paths[entry_id as usize].clone()])
+    });
+    id
 }
