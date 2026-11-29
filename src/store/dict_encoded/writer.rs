@@ -185,6 +185,17 @@ impl ColumnBuffer {
         self.doc_multi_value_counts.push(count_tag);
     }
 
+    #[inline]
+    fn rollback_direct_push(&mut self) {
+        self.doc_vals.pop();
+        self.doc_multi_value_counts.pop();
+        if !self.dedup_enabled {
+            if let Some(prev_off) = self.dict_offsets.pop() {
+                self.dict_bytes.truncate(prev_off as usize);
+            }
+        }
+    }
+
     fn into_raw(self) -> RawColumn {
         RawColumn {
             dict_bytes: self.dict_bytes,
@@ -235,6 +246,12 @@ struct PendingCol {
     val_indices: SmallVec<[u32; 1]>,
 }
 
+enum DirectResult {
+    Committed,
+    ShapeMismatch,
+    FallbackGeneric,
+}
+
 /// Completed uncompressed block ready to be compressed (on the main or dedicated thread).
 pub(crate) struct RawDictBlock {
     pub(crate) num_docs: u32,
@@ -276,6 +293,7 @@ pub(crate) struct DictEncodedBlockBuilder {
     pending_col_ids: Vec<u32>,
     pending_val_bytes: Vec<u8>,
     pending_val_ranges: Vec<(u32, u32)>,
+    val_scratch: Vec<u8>,
     path_scratch: Vec<u8>,
     field_counts_scratch: Vec<(Field, u32)>,
 
@@ -298,6 +316,7 @@ impl Default for DictEncodedBlockBuilder {
             pending_col_ids: Vec::new(),
             pending_val_bytes: Vec::new(),
             pending_val_ranges: Vec::new(),
+            val_scratch: Vec::new(),
             path_scratch: Vec::new(),
             field_counts_scratch: Vec::new(),
             approx_uncompressed_bytes: 0,
@@ -332,6 +351,21 @@ impl DictEncodedBlockBuilder {
 
     /// Adds a document to the current block.
     pub(crate) fn add_document<D: Document>(&mut self, doc: &D, schema: &Schema) -> io::Result<()> {
+        if let Some(shape_id) = self.last_shape_id {
+            match self.try_add_same_shape_direct(doc, schema, shape_id)? {
+                DirectResult::Committed => return Ok(()),
+                DirectResult::ShapeMismatch => {}
+                DirectResult::FallbackGeneric => {
+                    self.clear_pending();
+                    self.collect_generic(doc, schema)?;
+                    self.approx_uncompressed_bytes +=
+                        self.pending_val_bytes.len() + self.pending_cols.len() * 8;
+                    self.commit_pending();
+                    return Ok(());
+                }
+            }
+        }
+
         self.clear_pending();
 
         let used_fast_path = self.try_collect_fast_path(doc, schema)?;
@@ -432,6 +466,90 @@ impl DictEncodedBlockBuilder {
         }
         self.external_path_map[idx] = (self.block_gen, col_id);
         Ok(col_id)
+    }
+
+    fn try_add_same_shape_direct<D: Document>(
+        &mut self,
+        doc: &D,
+        schema: &Schema,
+        shape_id: u32,
+    ) -> io::Result<DirectResult> {
+        let expected_len = self.shapes[shape_id as usize].col_ids.len();
+        let mut col_pos: usize = 0;
+        let mut doc_bytes: usize = 0;
+        let mut mismatched = false;
+        let mut error: Option<io::Error> = None;
+
+        let completed = doc.for_each_stored_path(schema, &mut |doc_path_id, item| {
+            if mismatched || error.is_some() {
+                return;
+            }
+            let col_id = match self.resolve_external_path(doc, doc_path_id) {
+                Ok(id) => id,
+                Err(err) => {
+                    error = Some(err);
+                    return;
+                }
+            };
+            let shape = &mut self.shapes[shape_id as usize];
+            if col_pos >= shape.col_ids.len() || shape.col_ids[col_pos] != col_id {
+                mismatched = true;
+                return;
+            }
+            let col_buf = &mut shape.columns[col_pos];
+            let res = match item {
+                PathItem::Leaf(leaf) => push_leaf_direct(col_buf, &mut self.val_scratch, leaf),
+                PathItem::EmptyObject => push_empty_container_direct(
+                    col_buf,
+                    &mut self.val_scratch,
+                    type_codes::OBJECT_CODE,
+                ),
+                PathItem::Array(0) => push_empty_container_direct(
+                    col_buf,
+                    &mut self.val_scratch,
+                    type_codes::ARRAY_CODE,
+                ),
+                PathItem::Array(_) => {
+                    mismatched = true;
+                    return;
+                }
+            };
+            match res {
+                Ok(nbytes) => {
+                    col_buf.push_count(0);
+                    doc_bytes += nbytes;
+                    col_pos += 1;
+                }
+                Err(err) => {
+                    error = Some(err);
+                }
+            }
+        });
+
+        if let Some(err) = error {
+            let shape = &mut self.shapes[shape_id as usize];
+            for col in &mut shape.columns[..col_pos] {
+                col.rollback_direct_push();
+            }
+            return Err(err);
+        }
+        if !completed {
+            let shape = &mut self.shapes[shape_id as usize];
+            for col in &mut shape.columns[..col_pos] {
+                col.rollback_direct_push();
+            }
+            return Ok(DirectResult::FallbackGeneric);
+        }
+        if mismatched || col_pos != expected_len {
+            let shape = &mut self.shapes[shape_id as usize];
+            for col in &mut shape.columns[..col_pos] {
+                col.rollback_direct_push();
+            }
+            return Ok(DirectResult::ShapeMismatch);
+        }
+        self.doc_shape_ids.push(shape_id);
+        self.approx_uncompressed_bytes += doc_bytes + col_pos * 8;
+        Ok(DirectResult::Committed)
     }
 
     fn try_collect_fast_path<D: Document>(&mut self, doc: &D, schema: &Schema) -> io::Result<bool> {
@@ -683,17 +801,7 @@ impl DictEncodedBlockBuilder {
         normalize_pretok_to_str: bool,
     ) -> io::Result<u32> {
         let start = self.pending_val_bytes.len() as u32;
-        let mut ser = BinaryValueSerializer::new(&mut self.pending_val_bytes);
-        match leaf {
-            ReferenceValueLeaf::PreTokStr(pt) if normalize_pretok_to_str => {
-                ser.serialize_value(ReferenceValue::Leaf::<&OwnedValue>(
-                    ReferenceValueLeaf::Str(&pt.text),
-                ))?;
-            }
-            other => {
-                ser.serialize_value(ReferenceValue::Leaf::<&OwnedValue>(other))?;
-            }
-        }
+        serialize_leaf(&mut self.pending_val_bytes, leaf, normalize_pretok_to_str)?;
         let end = self.pending_val_bytes.len() as u32;
         let val_idx = self.pending_val_ranges.len() as u32;
         self.pending_val_ranges.push((start, end));
@@ -872,6 +980,58 @@ pub(crate) fn compress_dict_block(
     }
 
     Ok(())
+}
+
+#[inline]
+fn serialize_leaf(
+    out: &mut Vec<u8>,
+    leaf: ReferenceValueLeaf<'_>,
+    normalize_pretok_to_str: bool,
+) -> io::Result<()> {
+    let mut ser = BinaryValueSerializer::new(out);
+    match leaf {
+        ReferenceValueLeaf::PreTokStr(pt) if normalize_pretok_to_str => ser.serialize_value(
+            ReferenceValue::Leaf::<&OwnedValue>(ReferenceValueLeaf::Str(&pt.text)),
+        ),
+        other => ser.serialize_value(ReferenceValue::Leaf::<&OwnedValue>(other)),
+    }
+}
+
+#[inline]
+fn push_leaf_direct(
+    col_buf: &mut ColumnBuffer,
+    val_scratch: &mut Vec<u8>,
+    leaf: ReferenceValueLeaf<'_>,
+) -> io::Result<usize> {
+    if !col_buf.dedup_enabled {
+        let start = col_buf.dict_bytes.len();
+        let val_id = col_buf.dict_offsets.len() as u32;
+        col_buf.dict_offsets.push(start as u32);
+        if let Err(err) = serialize_leaf(&mut col_buf.dict_bytes, leaf, true) {
+            col_buf.dict_bytes.truncate(start);
+            col_buf.dict_offsets.pop();
+            return Err(err);
+        }
+        col_buf.doc_vals.push(val_id);
+        return Ok(col_buf.dict_bytes.len() - start);
+    }
+    val_scratch.clear();
+    serialize_leaf(val_scratch, leaf, true)?;
+    col_buf.push_value(val_scratch);
+    Ok(val_scratch.len())
+}
+
+#[inline]
+fn push_empty_container_direct(
+    col_buf: &mut ColumnBuffer,
+    val_scratch: &mut Vec<u8>,
+    type_code: u8,
+) -> io::Result<usize> {
+    val_scratch.clear();
+    val_scratch.push(type_code);
+    VInt(0).serialize(val_scratch)?;
+    col_buf.push_value(val_scratch);
+    Ok(val_scratch.len())
 }
 
 #[inline]
