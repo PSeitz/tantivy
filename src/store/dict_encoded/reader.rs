@@ -49,7 +49,8 @@ impl DecodedColumn {
 
     /// Returns `(multi_value_count, value_ids)` for `row`.
     /// `multi_value_count == 0` indicates a scalar value (`value_ids.len() == 1`).
-    /// `multi_value_count >= 1` indicates a multi-value field or JSON array with that many elements.
+    /// `multi_value_count >= 1` indicates a multi-value field or JSON array with that many
+    /// elements.
     #[inline]
     fn row_value_ids(&self, row: usize) -> io::Result<(u32, &[u32])> {
         match &self.multi_value_counts {

@@ -190,11 +190,11 @@ use super::*;
 /// time into distinct `path_id`s whose resolved segment sequences carry the full key chain
 /// from the top-level schema field down to the leaf (e.g. `["_dynamic", "attrs", "host"]`).
 ///
-/// - A scalar field or nested JSON leaf emits `PathItem::Leaf(leaf)`. Multi-valued top-level
-///   fields emit `PathItem::Leaf` multiple times for the same `path_id`.
-/// - A JSON array of scalar leaves emits `PathItem::Array(len)` followed by `len`
-///   `PathItem::Leaf` items for the same `path_id`, preserving the distinction between a
-///   single-element array `["a"]` and a scalar `"a"` as well as empty arrays `[]`.
+/// - A scalar field or nested JSON leaf emits `PathItem::Leaf(leaf)`. Multi-valued top-level fields
+///   emit `PathItem::Leaf` multiple times for the same `path_id`.
+/// - A JSON array of scalar leaves emits `PathItem::Array(len)` followed by `len` `PathItem::Leaf`
+///   items for the same `path_id`, preserving the distinction between a single-element array
+///   `["a"]` and a scalar `"a"` as well as empty arrays `[]`.
 /// - An empty JSON object `{}` emits `PathItem::EmptyObject` for its `path_id`.
 /// - Documents containing nested arrays of objects/arrays return `false` from
 ///   [`Document::for_each_stored_path`] so callers fall back to
@@ -214,13 +214,11 @@ pub enum PathItem<'a> {
 pub trait Document: Send + Sync + 'static {
     /// The value of the field.
     type Value<'a>: Value<'a> + Clone
-    where
-        Self: 'a;
+    where Self: 'a;
 
     /// The iterator over all of the fields and values within the doc.
     type FieldsValuesIter<'a>: Iterator<Item = (Field, Self::Value<'a>)>
-    where
-        Self: 'a;
+    where Self: 'a;
 
     /// If `true`, [`Self::iter_fields_and_values`] guarantees entries are yielded in
     /// non-decreasing [`Field`] order, allowing writers to skip per-document sorting.
@@ -258,9 +256,7 @@ pub trait Document: Send + Sync + 'static {
     /// `TantivyDocument`; `TantivyDocument` overrides it to return itself, so indexing the
     /// default document type costs nothing extra.
     fn into_tantivy_document(self) -> TantivyDocument
-    where
-        Self: Sized,
-    {
+    where Self: Sized {
         let mut doc = TantivyDocument::new();
         for (field, value) in self.iter_fields_and_values() {
             doc.add_field_value(field, value);

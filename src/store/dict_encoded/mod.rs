@@ -1,13 +1,15 @@
 //! Dictionary-encoded, shape-grouped columnar document store (`DocStoreVersion::DictEncoded`).
 //!
 //! Each block is self-contained and preserves document order:
-//! 1. `paths`: length-prefixed UTF-8 segment sequences (first segment = top-level field
-//!    name, remaining segments = nested JSON keys).
+//! 1. `paths`: length-prefixed UTF-8 segment sequences (first segment = top-level field name,
+//!    remaining segments = nested JSON keys).
 //! 2. `shapes`: each shape is a `Vec<u32>` of `path_id`s present in matching documents.
-//! 3. `doc_shape_ids`: `[u32]` mapping each document in the block to its shape (4 byte lanes + ZSTD).
+//! 3. `doc_shape_ids`: `[u32]` mapping each document in the block to its shape (4 byte lanes +
+//!    ZSTD).
 //! 4. `dict`: one ZSTD-compressed blob of Tantivy-tagged unique values grouped by column.
-//! 5. `value_ids`: per shape and column, optional `multi_value_counts` (`0` = scalar value,
-//!    `>= 1` = multi-value or JSON array element count) and dictionary `value_ids` (each 4 byte lanes + ZSTD).
+//! 5. `value_ids`: per shape and column, optional `multi_value_counts` (`0` = scalar value, `>= 1`
+//!    = multi-value or JSON array element count) and dictionary `value_ids` (each 4 byte lanes +
+//!    ZSTD).
 
 mod reader;
 mod writer;
