@@ -71,9 +71,11 @@ impl SegmentPlugin for StorePlugin {
                     .enumerate()
                     .map(|(i, store)| store.iter_raw(ctx.readers[i].alive_bitset()))
                     .collect();
-                copy_mapped_docs(iters, ctx.doc_id_mapping.iter_old_doc_addrs(), |doc_bytes| {
-                    store_writer.store_bytes(&doc_bytes)
-                })?;
+                copy_mapped_docs(
+                    iters,
+                    ctx.doc_id_mapping.iter_old_doc_addrs(),
+                    |doc_bytes| store_writer.store_bytes(&doc_bytes),
+                )?;
             }
         } else {
             debug!("trivial-doc-id-mapping");

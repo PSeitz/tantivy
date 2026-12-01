@@ -103,7 +103,8 @@ struct ColumnBuilder {
     dict_lookup: IdHashTable,
     dedup_enabled: bool,
     value_ids: Vec<u32>,
-    /// Encoded count per row: `0` for a scalar value, `>= 1` for a multi-value field or JSON array.
+    /// Encoded count per row: `0` for a scalar value, `>= 1` for a multi-value field or JSON
+    /// array.
     multi_value_counts: Vec<u32>,
     has_multi_values: bool,
 }
