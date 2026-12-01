@@ -202,18 +202,8 @@ impl InvertedIndexPluginWriter {
         doc: &D,
     ) -> crate::Result<()> {
         if D::FIELDS_SORTED {
-            let mut prev_field: Option<Field> = None;
-            let iter = doc.iter_fields_and_values().inspect(|(field, _)| {
-                if let Some(prev) = prev_field {
-                    debug_assert!(
-                        *field >= prev,
-                        "Document::FIELDS_SORTED is true, but fields were not in non-decreasing \
-                         order ({prev:?} followed by {field:?})"
-                    );
-                }
-                prev_field = Some(*field);
-            });
-            self.index_sorted_fields(doc_id, iter)
+            debug_assert!(doc.iter_fields_and_values().map(|(f, _)| f).is_sorted());
+            self.index_sorted_fields(doc_id, doc.iter_fields_and_values())
         } else {
             let sorted = doc
                 .iter_fields_and_values()

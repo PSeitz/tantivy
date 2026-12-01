@@ -57,45 +57,23 @@ impl SegmentPlugin for StorePlugin {
                 .collect::<Result<_, _>>()?;
 
             if is_dict_encoded {
-                let mut document_iterators: Vec<_> = store_readers
+                let iters = store_readers
                     .iter()
                     .enumerate()
                     .map(|(i, store)| store.iter::<TantivyDocument>(ctx.readers[i].alive_bitset()))
                     .collect();
-
-                for old_doc_addr in ctx.doc_id_mapping.iter_old_doc_addrs() {
-                    let doc_it = &mut document_iterators[old_doc_addr.segment_ord as usize];
-                    if let Some(doc_res) = doc_it.next() {
-                        let doc = doc_res?;
-                        store_writer.store(&doc, &schema)?;
-                    } else {
-                        return Err(crate::error::DataCorruption::comment_only(format!(
-                            "unexpected missing document in docstore on merge, doc address \
-                             {old_doc_addr:?}",
-                        ))
-                        .into());
-                    }
-                }
+                copy_mapped_docs(iters, ctx.doc_id_mapping.iter_old_doc_addrs(), |doc| {
+                    store_writer.store(&doc, &schema)
+                })?;
             } else {
-                let mut document_iterators: Vec<_> = store_readers
+                let iters = store_readers
                     .iter()
                     .enumerate()
                     .map(|(i, store)| store.iter_raw(ctx.readers[i].alive_bitset()))
                     .collect();
-
-                for old_doc_addr in ctx.doc_id_mapping.iter_old_doc_addrs() {
-                    let doc_bytes_it = &mut document_iterators[old_doc_addr.segment_ord as usize];
-                    if let Some(doc_bytes_res) = doc_bytes_it.next() {
-                        let doc_bytes = doc_bytes_res?;
-                        store_writer.store_bytes(&doc_bytes)?;
-                    } else {
-                        return Err(crate::error::DataCorruption::comment_only(format!(
-                            "unexpected missing document in docstore on merge, doc address \
-                             {old_doc_addr:?}",
-                        ))
-                        .into());
-                    }
-                }
+                copy_mapped_docs(iters, ctx.doc_id_mapping.iter_old_doc_addrs(), |doc_bytes| {
+                    store_writer.store_bytes(&doc_bytes)
+                })?;
             }
         } else {
             debug!("trivial-doc-id-mapping");
@@ -139,6 +117,25 @@ impl SegmentPlugin for StorePlugin {
             ComponentSpaceUsage::Store(store.space_usage()),
         )]))
     }
+}
+
+fn copy_mapped_docs<T, I: Iterator<Item = crate::Result<T>>>(
+    mut iters: Vec<I>,
+    doc_addrs: impl Iterator<Item = crate::DocAddress>,
+    mut write: impl FnMut(T) -> std::io::Result<()>,
+) -> crate::Result<()> {
+    for old_doc_addr in doc_addrs {
+        let doc = iters[old_doc_addr.segment_ord as usize]
+            .next()
+            .ok_or_else(|| {
+                crate::error::DataCorruption::comment_only(format!(
+                    "unexpected missing document in docstore on merge, doc address \
+                     {old_doc_addr:?}",
+                ))
+            })??;
+        write(doc)?;
+    }
+    Ok(())
 }
 
 /// Accumulates and serializes stored documents for a segment.

@@ -57,12 +57,8 @@ impl StoreWriter {
         dedicated_thread: bool,
         doc_store_version: DocStoreVersion,
     ) -> io::Result<StoreWriter> {
-        let block_compressor = BlockCompressor::new_with_version(
-            compressor,
-            writer,
-            dedicated_thread,
-            doc_store_version,
-        )?;
+        let block_compressor =
+            BlockCompressor::new(compressor, writer, dedicated_thread, doc_store_version)?;
         let dict_block = if doc_store_version == DocStoreVersion::DictEncoded {
             Some(DictEncodedBlockBuilder::default())
         } else {
@@ -91,7 +87,7 @@ impl StoreWriter {
     /// The memory used (inclusive childs)
     pub fn mem_usage(&self) -> usize {
         if let Some(dict_block) = &self.dict_block {
-            dict_block.mem_usage()
+            dict_block.allocated_bytes()
         } else {
             self.current_block.capacity() + self.doc_pos.capacity() * std::mem::size_of::<u32>()
         }
@@ -100,7 +96,7 @@ impl StoreWriter {
     /// Checks if the current block is full, and if so, compresses and flushes it.
     fn check_flush_block(&mut self) -> io::Result<()> {
         if let Some(dict_block) = &self.dict_block {
-            if dict_block.approx_uncompressed_bytes() >= self.block_size {
+            if dict_block.estimated_uncompressed_bytes() >= self.block_size {
                 self.send_current_block_to_compressor()?;
             }
             return Ok(());
@@ -120,9 +116,8 @@ impl StoreWriter {
             if dict_block.is_empty() {
                 return Ok(());
             }
-            let raw_block = dict_block.take_raw_block();
-            self.block_compressor
-                .compress_dict_block_and_write(raw_block)?;
+            let block = dict_block.take_block();
+            self.block_compressor.compress_dict_block_and_write(block)?;
             return Ok(());
         }
         // We don't do anything if the current block is empty to begin with.
@@ -153,7 +148,7 @@ impl StoreWriter {
     /// of documents.
     pub fn store<D: Document>(&mut self, document: &D, schema: &Schema) -> io::Result<()> {
         if let Some(dict_block) = &mut self.dict_block {
-            dict_block.add_document(document, schema)?;
+            dict_block.add_document(document, schema);
             self.check_flush_block()?;
             return Ok(());
         }
