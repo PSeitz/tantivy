@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use common::{BinarySerializable, OwnedBytes};
 use lru::LruCache;
 
+use super::dict_encoded::{decode_dict_block, DecodedDictBlock};
 use super::footer::DocStoreFooter;
 use super::index::SkipIndex;
 use super::Decompressor;
@@ -16,6 +17,7 @@ use crate::directory::FileSlice;
 use crate::error::DataCorruption;
 use crate::fastfield::AliveBitSet;
 use crate::schema::document::{BinaryDocumentDeserializer, DocumentDeserialize};
+use crate::schema::Schema;
 use crate::space_usage::StoreSpaceUsage;
 use crate::store::index::Checkpoint;
 use crate::DocId;
@@ -24,19 +26,44 @@ use crate::Executor;
 
 pub(crate) const DOCSTORE_CACHE_CAPACITY: usize = 100;
 
-type Block = OwnedBytes;
+#[derive(Clone)]
+enum Block {
+    Row(OwnedBytes),
+    Dict(Arc<DecodedDictBlock>),
+}
+
+fn decode_block(
+    doc_store_version: DocStoreVersion,
+    decompressor: Decompressor,
+    compressed_block: OwnedBytes,
+) -> io::Result<Block> {
+    if doc_store_version == DocStoreVersion::DictEncoded {
+        Ok(Block::Dict(Arc::new(decode_dict_block(
+            compressed_block.as_slice(),
+        )?)))
+    } else {
+        Ok(Block::Row(decompressor.decompress_block(compressed_block)?))
+    }
+}
 
 /// The format version of the document store.
-#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
-pub(crate) enum DocStoreVersion {
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub enum DocStoreVersion {
+    /// Legacy row-oriented format with microsecond timestamps.
     V1 = 1,
+    /// Row-oriented format with nanosecond timestamps.
     V2 = 2,
+    /// Shape-grouped, dictionary-encoded columnar format with 4-lane ZSTD `u32` streams.
+    DictEncoded = 3,
 }
 impl Display for DocStoreVersion {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             DocStoreVersion::V1 => write!(f, "V1"),
             DocStoreVersion::V2 => write!(f, "V2"),
+            DocStoreVersion::DictEncoded => write!(f, "DictEncoded"),
         }
     }
 }
@@ -49,6 +76,7 @@ impl BinarySerializable for DocStoreVersion {
         Ok(match u32::deserialize(reader)? {
             1 => DocStoreVersion::V1,
             2 => DocStoreVersion::V2,
+            3 => DocStoreVersion::DictEncoded,
             v => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -67,6 +95,7 @@ pub struct StoreReader {
     skip_index: Arc<SkipIndex>,
     space_usage: StoreSpaceUsage,
     cache: BlockCache,
+    schema: Option<Schema>,
 }
 
 /// The cache for decompressed blocks.
@@ -155,6 +184,16 @@ impl StoreReader {
     /// `cache_num_blocks` sets the number of decompressed blocks to be cached in an LRU.
     /// The size of blocks is configurable, this should be reflexted in the
     pub fn open(store_file: FileSlice, cache_num_blocks: usize) -> io::Result<StoreReader> {
+        Self::open_with_schema(store_file, cache_num_blocks, None)
+    }
+
+    /// Opens a store reader with an optional [`Schema`] (required for
+    /// [`DocStoreVersion::DictEncoded`]).
+    pub fn open_with_schema(
+        store_file: FileSlice,
+        cache_num_blocks: usize,
+        schema: Option<Schema>,
+    ) -> io::Result<StoreReader> {
         let (footer, data_and_offset) = DocStoreFooter::extract_footer(store_file)?;
 
         let (data_file, offset_index_file) = data_and_offset.split(footer.offset as usize);
@@ -174,6 +213,7 @@ impl StoreReader {
             },
             skip_index: Arc::new(skip_index),
             space_usage,
+            schema,
         })
     }
 
@@ -183,6 +223,10 @@ impl StoreReader {
 
     pub(crate) fn decompressor(&self) -> Decompressor {
         self.decompressor
+    }
+
+    pub(crate) fn doc_store_version(&self) -> DocStoreVersion {
+        self.doc_store_version
     }
 
     /// Returns the cache hit and miss statistics of the store reader.
@@ -218,12 +262,12 @@ impl StoreReader {
         }
 
         let compressed_block = self.get_compressed_block(checkpoint)?;
-        let decompressed_block = self.decompressor.decompress_block(compressed_block)?;
+        let decoded_block =
+            decode_block(self.doc_store_version, self.decompressor, compressed_block)?;
 
-        self.cache
-            .put_into_cache(cache_key, decompressed_block.clone());
+        self.cache.put_into_cache(cache_key, decoded_block.clone());
 
-        Ok(decompressed_block)
+        Ok(decoded_block)
     }
 
     /// Reads a given document.
@@ -253,21 +297,30 @@ impl StoreReader {
     pub fn get_document_bytes(&self, doc_id: DocId) -> crate::Result<OwnedBytes> {
         let checkpoint = self.block_checkpoint(doc_id)?;
         let block = self.read_block(&checkpoint)?;
-        Self::get_document_bytes_from_block(block, doc_id, &checkpoint)
+        self.extract_doc_bytes_from_block(&block, doc_id - checkpoint.doc_range.start)
     }
 
-    /// Advanced API.
-    ///
-    /// In most cases use [`get_document_bytes`](Self::get_document_bytes).
-    fn get_document_bytes_from_block(
-        block: OwnedBytes,
-        doc_id: DocId,
-        checkpoint: &Checkpoint,
+    fn extract_doc_bytes_from_block(
+        &self,
+        block: &Block,
+        doc_pos: u32,
     ) -> crate::Result<OwnedBytes> {
-        let doc_pos = doc_id - checkpoint.doc_range.start;
-
-        let range = block_read_index(&block, doc_pos)?;
-        Ok(block.slice(range))
+        match block {
+            Block::Row(bytes) => {
+                let range = block_read_index(bytes, doc_pos)?;
+                Ok(bytes.slice(range))
+            }
+            Block::Dict(dict_block) => {
+                let schema = self.schema.as_ref().ok_or_else(|| {
+                    crate::TantivyError::InternalError(
+                        "Schema is required to read DictEncoded doc store".to_owned(),
+                    )
+                })?;
+                let mut buf = Vec::new();
+                dict_block.write_v2_doc(doc_pos as usize, schema, &mut buf)?;
+                Ok(OwnedBytes::new(buf))
+            }
+        }
     }
 
     /// Iterator over all Documents in their order as they are stored in the doc store.
@@ -344,8 +397,7 @@ impl StoreReader {
                         std::io::Error::new(error_kind, "error when reading block in doc store")
                     })?;
 
-                let range = block_read_index(&block, doc_pos)?;
-                Ok(block.slice(range))
+                self.extract_doc_bytes_from_block(&block, doc_pos)
             })
     }
 
@@ -401,20 +453,24 @@ impl StoreReader {
             .await?;
 
         let decompressor = self.decompressor;
-        let decompressed_block = if decompressor == Decompressor::None {
+        let doc_store_version = self.doc_store_version;
+        let decoded_block = if doc_store_version != DocStoreVersion::DictEncoded
+            && decompressor == Decompressor::None
+        {
             // No need to offload a no-op to the blocking pool.
-            decompressor.decompress_block(compressed_block)?
+            decode_block(doc_store_version, decompressor, compressed_block)?
         } else {
             executor
-                .spawn_blocking(move || decompressor.decompress_block(compressed_block))
+                .spawn_blocking(move || {
+                    decode_block(doc_store_version, decompressor, compressed_block)
+                })
                 .await
                 .expect("decompression panicked")?
         };
 
-        self.cache
-            .put_into_cache(cache_key, decompressed_block.clone());
+        self.cache.put_into_cache(cache_key, decoded_block.clone());
 
-        Ok(decompressed_block)
+        Ok(decoded_block)
     }
 
     /// Reads raw bytes of a given document asynchronously.
@@ -425,7 +481,7 @@ impl StoreReader {
     ) -> crate::Result<OwnedBytes> {
         let checkpoint = self.block_checkpoint(doc_id)?;
         let block = self.read_block_async(&checkpoint, executor).await?;
-        Self::get_document_bytes_from_block(block, doc_id, &checkpoint)
+        self.extract_doc_bytes_from_block(&block, doc_id - checkpoint.doc_range.start)
     }
 
     /// Fetches a document asynchronously. Async version of [`get`](Self::get).

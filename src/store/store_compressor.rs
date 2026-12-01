@@ -5,7 +5,8 @@ use std::{io, thread};
 
 use common::{BinarySerializable, CountingWriter, TerminatingWrite};
 
-use super::DOC_STORE_VERSION;
+use super::dict_encoded::{compress_dict_block, UncompressedDictBlock};
+use super::DocStoreVersion;
 use crate::directory::WritePtr;
 use crate::store::footer::DocStoreFooter;
 use crate::store::index::{Checkpoint, SkipIndexBuilder};
@@ -22,8 +23,13 @@ enum BlockCompressorVariants {
 }
 
 impl BlockCompressor {
-    pub fn new(compressor: Compressor, wrt: WritePtr, dedicated_thread: bool) -> io::Result<Self> {
-        let block_compressor_impl = BlockCompressorImpl::new(compressor, wrt);
+    pub fn new(
+        compressor: Compressor,
+        wrt: WritePtr,
+        dedicated_thread: bool,
+        doc_store_version: DocStoreVersion,
+    ) -> io::Result<Self> {
+        let block_compressor_impl = BlockCompressorImpl::new(compressor, wrt, doc_store_version);
         if dedicated_thread {
             let dedicated_thread_compressor =
                 DedicatedThreadBlockCompressorImpl::new(block_compressor_impl)?;
@@ -54,6 +60,21 @@ impl BlockCompressor {
         Ok(())
     }
 
+    pub fn compress_dict_block_and_write(
+        &mut self,
+        block: UncompressedDictBlock,
+    ) -> io::Result<()> {
+        match &mut self.0 {
+            BlockCompressorVariants::SameThread(block_compressor) => {
+                block_compressor.compress_dict_block_and_write(&block)?;
+            }
+            BlockCompressorVariants::DedicatedThread(different_thread_block_compressor) => {
+                different_thread_block_compressor.compress_dict_block_and_write(block)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn stack_reader(&mut self, store_reader: StoreReader) -> io::Result<()> {
         match &mut self.0 {
             BlockCompressorVariants::SameThread(block_compressor) => {
@@ -79,6 +100,7 @@ impl BlockCompressor {
 
 struct BlockCompressorImpl {
     compressor: Compressor,
+    doc_store_version: DocStoreVersion,
     first_doc_in_block: DocId,
     offset_index_writer: SkipIndexBuilder,
     intermediary_buffer: Vec<u8>,
@@ -86,14 +108,23 @@ struct BlockCompressorImpl {
 }
 
 impl BlockCompressorImpl {
-    fn new(compressor: Compressor, writer: WritePtr) -> Self {
+    fn new(compressor: Compressor, writer: WritePtr, doc_store_version: DocStoreVersion) -> Self {
         Self {
             compressor,
+            doc_store_version,
             first_doc_in_block: 0,
             offset_index_writer: SkipIndexBuilder::new(),
             intermediary_buffer: Vec::new(),
             writer: CountingWriter::wrap(writer),
         }
+    }
+
+    fn zstd_compression_level(&self) -> Option<i32> {
+        #[cfg(feature = "zstd-compression")]
+        if let Compressor::Zstd(zstd) = self.compressor {
+            return zstd.compression_level;
+        }
+        None
     }
 
     fn compress_block_and_write(&mut self, data: &[u8], num_docs_in_block: u32) -> io::Result<()> {
@@ -108,6 +139,27 @@ impl BlockCompressorImpl {
 
         self.register_checkpoint(Checkpoint {
             doc_range: self.first_doc_in_block..self.first_doc_in_block + num_docs_in_block,
+            byte_range: start_offset..end_offset,
+        });
+        Ok(())
+    }
+
+    fn compress_dict_block_and_write(&mut self, block: &UncompressedDictBlock) -> io::Result<()> {
+        let num_docs = block.num_docs();
+        assert!(num_docs > 0);
+        self.intermediary_buffer.clear();
+        compress_dict_block(
+            block,
+            self.zstd_compression_level(),
+            &mut self.intermediary_buffer,
+        )?;
+
+        let start_offset = self.writer.written_bytes() as usize;
+        self.writer.write_all(&self.intermediary_buffer)?;
+        let end_offset = self.writer.written_bytes() as usize;
+
+        self.register_checkpoint(Checkpoint {
+            doc_range: self.first_doc_in_block..self.first_doc_in_block + num_docs,
             byte_range: start_offset..end_offset,
         });
         Ok(())
@@ -147,7 +199,7 @@ impl BlockCompressorImpl {
         let docstore_footer = DocStoreFooter::new(
             header_offset,
             Decompressor::from(self.compressor),
-            DOC_STORE_VERSION,
+            self.doc_store_version,
         );
         self.offset_index_writer.serialize_into(&mut self.writer)?;
         docstore_footer.serialize(&mut self.writer)?;
@@ -161,6 +213,7 @@ enum BlockCompressorMessage {
         block_data: Vec<u8>,
         num_docs_in_block: u32,
     },
+    CompressDictBlockAndWrite(UncompressedDictBlock),
     Stack(StoreReader),
 }
 
@@ -187,6 +240,9 @@ impl DedicatedThreadBlockCompressorImpl {
                             block_compressor
                                 .compress_block_and_write(&block_data[..], num_docs_in_block)?;
                         }
+                        BlockCompressorMessage::CompressDictBlockAndWrite(block) => {
+                            block_compressor.compress_dict_block_and_write(&block)?;
+                        }
                         BlockCompressorMessage::Stack(store_reader) => {
                             block_compressor.stack(store_reader)?;
                         }
@@ -206,6 +262,10 @@ impl DedicatedThreadBlockCompressorImpl {
             block_data: bytes.to_vec(),
             num_docs_in_block,
         })
+    }
+
+    fn compress_dict_block_and_write(&mut self, block: UncompressedDictBlock) -> io::Result<()> {
+        self.send(BlockCompressorMessage::CompressDictBlockAndWrite(block))
     }
 
     fn stack_reader(&mut self, store_reader: StoreReader) -> io::Result<()> {
@@ -261,8 +321,20 @@ mod tests {
         let path2 = Path::new("path2");
         let wrt1 = ram_directory.open_write(path1).unwrap();
         let wrt2 = ram_directory.open_write(path2).unwrap();
-        let block_compressor1 = BlockCompressor::new(Compressor::None, wrt1, true).unwrap();
-        let block_compressor2 = BlockCompressor::new(Compressor::None, wrt2, false).unwrap();
+        let block_compressor1 = BlockCompressor::new(
+            Compressor::None,
+            wrt1,
+            true,
+            crate::store::DOC_STORE_VERSION,
+        )
+        .unwrap();
+        let block_compressor2 = BlockCompressor::new(
+            Compressor::None,
+            wrt2,
+            false,
+            crate::store::DOC_STORE_VERSION,
+        )
+        .unwrap();
         populate_block_compressor(block_compressor1).unwrap();
         populate_block_compressor(block_compressor2).unwrap();
         let data1 = ram_directory.open_read(path1).unwrap();

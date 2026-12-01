@@ -31,6 +31,7 @@
 
 mod compressors;
 mod decompressors;
+pub mod dict_encoded;
 mod footer;
 mod index;
 pub mod plugin;
@@ -40,8 +41,8 @@ mod writer;
 pub use self::compressors::{Compressor, ZstdCompressor};
 pub use self::decompressors::Decompressor;
 pub use self::plugin::{StorePlugin, StorePluginWriter};
-pub use self::reader::{CacheStats, StoreReader};
-pub(crate) use self::reader::{DocStoreVersion, DOCSTORE_CACHE_CAPACITY};
+pub(crate) use self::reader::DOCSTORE_CACHE_CAPACITY;
+pub use self::reader::{CacheStats, DocStoreVersion, StoreReader};
 pub use self::writer::StoreWriter;
 mod store_compressor;
 

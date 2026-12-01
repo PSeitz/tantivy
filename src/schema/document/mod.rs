@@ -180,9 +180,35 @@ pub use self::default_document::{
 };
 pub use self::erased::{ErasedDocument, ErasedValue};
 pub use self::owned_value::OwnedValue;
-pub(crate) use self::se::BinaryDocumentSerializer;
+pub(crate) use self::se::{BinaryDocumentSerializer, BinaryValueSerializer};
 pub use self::value::{ReferenceValue, ReferenceValueLeaf, Value};
 use super::*;
+
+/// An item emitted for a flattened stored path by [`Document::for_each_stored_path`].
+///
+/// There is intentionally no `Object` variant: nested JSON objects are flattened ahead of
+/// time into distinct `path_id`s whose resolved segment sequences carry the full key chain
+/// from the top-level schema field down to the leaf (e.g. `["_dynamic", "attrs", "host"]`).
+///
+/// - A scalar field or nested JSON leaf emits `PathItem::Leaf(leaf)`. Multi-valued top-level fields
+///   emit `PathItem::Leaf` multiple times for the same `path_id`.
+/// - A JSON array of scalar leaves emits `PathItem::Array(len)` followed by `len` `PathItem::Leaf`
+///   items for the same `path_id`, preserving the distinction between a single-element array
+///   `["a"]` and a scalar `"a"` as well as empty arrays `[]`.
+/// - An empty JSON object `{}` emits `PathItem::EmptyObject` for its `path_id`.
+/// - Documents containing nested arrays of objects/arrays return `false` from
+///   [`Document::for_each_stored_path`] so callers fall back to
+///   [`Document::iter_fields_and_values`].
+#[derive(Debug)]
+pub enum PathItem<'a> {
+    /// A single leaf value at the current flattened path.
+    Leaf(ReferenceValueLeaf<'a>),
+    /// Header for a JSON array of `usize` leaf elements emitted immediately after this item
+    /// for the same `path_id`.
+    Array(usize),
+    /// An empty JSON object `{}` at the current flattened path.
+    EmptyObject,
+}
 
 /// The core trait representing a document within the index.
 pub trait Document: Send + Sync + 'static {
@@ -194,8 +220,34 @@ pub trait Document: Send + Sync + 'static {
     type FieldsValuesIter<'a>: Iterator<Item = (Field, Self::Value<'a>)>
     where Self: 'a;
 
+    /// If `true`, [`Self::iter_fields_and_values`] guarantees entries are yielded in
+    /// non-decreasing [`Field`] order, allowing writers to skip per-document sorting.
+    const FIELDS_SORTED: bool = false;
+
     /// Get an iterator iterating over all fields and values in a document.
     fn iter_fields_and_values(&self) -> Self::FieldsValuesIter<'_>;
+
+    /// Resolves a dense `u32` `path_id` emitted by [`Self::for_each_stored_path`] to its
+    /// length-prefixed UTF-8 segment sequence (first segment = top-level field name,
+    /// remaining segments = nested JSON keys).
+    ///
+    /// Default returns `None`.
+    fn resolve_stored_path(&self, _path_id: u32) -> Option<&[u8]> {
+        None
+    }
+
+    /// Optional fast path emitting flattened `(path_id, PathItem)` pairs for all stored fields
+    /// and nested JSON leaves without building intermediate value iterators.
+    ///
+    /// Returns `true` if the document was emitted completely, or `false` to instruct callers
+    /// to fall back to [`Self::iter_fields_and_values`].
+    fn for_each_stored_path<'a>(
+        &'a self,
+        _schema: &Schema,
+        _f: &mut impl FnMut(u32, PathItem<'a>),
+    ) -> bool {
+        false
+    }
 
     /// Convert this document into the canonical [`TantivyDocument`] representation.
     ///

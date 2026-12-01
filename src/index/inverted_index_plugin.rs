@@ -201,10 +201,23 @@ impl InvertedIndexPluginWriter {
         doc_id: DocId,
         doc: &D,
     ) -> crate::Result<()> {
-        let vals_grouped_by_field = doc
-            .iter_fields_and_values()
-            .sorted_by_key(|(field, _)| *field)
-            .chunk_by(|(field, _)| *field);
+        if D::FIELDS_SORTED {
+            debug_assert!(doc.iter_fields_and_values().map(|(f, _)| f).is_sorted());
+            self.index_sorted_fields(doc_id, doc.iter_fields_and_values())
+        } else {
+            let sorted = doc
+                .iter_fields_and_values()
+                .sorted_by_key(|(field, _)| *field);
+            self.index_sorted_fields(doc_id, sorted)
+        }
+    }
+
+    fn index_sorted_fields<'a, V, I>(&mut self, doc_id: DocId, fields: I) -> crate::Result<()>
+    where
+        V: Value<'a>,
+        I: Iterator<Item = (Field, V)>,
+    {
+        let vals_grouped_by_field = fields.chunk_by(|(field, _)| *field);
 
         for (field, field_values) in &vals_grouped_by_field {
             let values = field_values.map(|el| el.1);
