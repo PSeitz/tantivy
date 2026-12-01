@@ -5,8 +5,8 @@ use std::{io, thread};
 
 use common::{BinarySerializable, CountingWriter, TerminatingWrite};
 
-use super::dict_encoded::{compress_dict_block, RawDictBlock};
-use super::{DocStoreVersion, DOC_STORE_VERSION};
+use super::dict_encoded::{compress_dict_block, UncompressedDictBlock};
+use super::DocStoreVersion;
 use crate::directory::WritePtr;
 use crate::store::footer::DocStoreFooter;
 use crate::store::index::{Checkpoint, SkipIndexBuilder};
@@ -23,12 +23,7 @@ enum BlockCompressorVariants {
 }
 
 impl BlockCompressor {
-    #[allow(dead_code)]
-    pub fn new(compressor: Compressor, wrt: WritePtr, dedicated_thread: bool) -> io::Result<Self> {
-        Self::new_with_version(compressor, wrt, dedicated_thread, DOC_STORE_VERSION)
-    }
-
-    pub fn new_with_version(
+    pub fn new(
         compressor: Compressor,
         wrt: WritePtr,
         dedicated_thread: bool,
@@ -65,7 +60,10 @@ impl BlockCompressor {
         Ok(())
     }
 
-    pub fn compress_dict_block_and_write(&mut self, block: RawDictBlock) -> io::Result<()> {
+    pub fn compress_dict_block_and_write(
+        &mut self,
+        block: UncompressedDictBlock,
+    ) -> io::Result<()> {
         match &mut self.0 {
             BlockCompressorVariants::SameThread(block_compressor) => {
                 block_compressor.compress_dict_block_and_write(&block)?;
@@ -146,8 +144,9 @@ impl BlockCompressorImpl {
         Ok(())
     }
 
-    fn compress_dict_block_and_write(&mut self, block: &RawDictBlock) -> io::Result<()> {
-        assert!(block.num_docs > 0);
+    fn compress_dict_block_and_write(&mut self, block: &UncompressedDictBlock) -> io::Result<()> {
+        let num_docs = block.num_docs();
+        assert!(num_docs > 0);
         self.intermediary_buffer.clear();
         compress_dict_block(
             block,
@@ -160,7 +159,7 @@ impl BlockCompressorImpl {
         let end_offset = self.writer.written_bytes() as usize;
 
         self.register_checkpoint(Checkpoint {
-            doc_range: self.first_doc_in_block..self.first_doc_in_block + block.num_docs,
+            doc_range: self.first_doc_in_block..self.first_doc_in_block + num_docs,
             byte_range: start_offset..end_offset,
         });
         Ok(())
@@ -214,7 +213,7 @@ enum BlockCompressorMessage {
         block_data: Vec<u8>,
         num_docs_in_block: u32,
     },
-    CompressDictBlockAndWrite(RawDictBlock),
+    CompressDictBlockAndWrite(UncompressedDictBlock),
     Stack(StoreReader),
 }
 
@@ -265,7 +264,7 @@ impl DedicatedThreadBlockCompressorImpl {
         })
     }
 
-    fn compress_dict_block_and_write(&mut self, block: RawDictBlock) -> io::Result<()> {
+    fn compress_dict_block_and_write(&mut self, block: UncompressedDictBlock) -> io::Result<()> {
         self.send(BlockCompressorMessage::CompressDictBlockAndWrite(block))
     }
 
@@ -322,8 +321,20 @@ mod tests {
         let path2 = Path::new("path2");
         let wrt1 = ram_directory.open_write(path1).unwrap();
         let wrt2 = ram_directory.open_write(path2).unwrap();
-        let block_compressor1 = BlockCompressor::new(Compressor::None, wrt1, true).unwrap();
-        let block_compressor2 = BlockCompressor::new(Compressor::None, wrt2, false).unwrap();
+        let block_compressor1 = BlockCompressor::new(
+            Compressor::None,
+            wrt1,
+            true,
+            crate::store::DOC_STORE_VERSION,
+        )
+        .unwrap();
+        let block_compressor2 = BlockCompressor::new(
+            Compressor::None,
+            wrt2,
+            false,
+            crate::store::DOC_STORE_VERSION,
+        )
+        .unwrap();
         populate_block_compressor(block_compressor1).unwrap();
         populate_block_compressor(block_compressor2).unwrap();
         let data1 = ram_directory.open_read(path1).unwrap();

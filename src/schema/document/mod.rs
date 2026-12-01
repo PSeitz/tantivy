@@ -243,10 +243,10 @@ pub trait Document: Send + Sync + 'static {
     ///
     /// Returns `true` if the document was emitted completely, or `false` to instruct callers
     /// to fall back to [`Self::iter_fields_and_values`].
-    fn for_each_stored_path(
-        &self,
+    fn for_each_stored_path<'a>(
+        &'a self,
         _schema: &Schema,
-        _f: &mut impl FnMut(u32, PathItem<'_>),
+        _f: &mut impl FnMut(u32, PathItem<'a>),
     ) -> bool {
         false
     }

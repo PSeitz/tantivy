@@ -27,12 +27,24 @@ use crate::Executor;
 pub(crate) const DOCSTORE_CACHE_CAPACITY: usize = 100;
 
 #[derive(Clone)]
-enum CachedBlock {
+enum Block {
     Row(OwnedBytes),
     Dict(Arc<DecodedDictBlock>),
 }
 
-type Block = CachedBlock;
+fn decode_block(
+    doc_store_version: DocStoreVersion,
+    decompressor: Decompressor,
+    compressed_block: OwnedBytes,
+) -> io::Result<Block> {
+    if doc_store_version == DocStoreVersion::DictEncoded {
+        Ok(Block::Dict(Arc::new(decode_dict_block(
+            compressed_block.as_slice(),
+        )?)))
+    } else {
+        Ok(Block::Row(decompressor.decompress_block(compressed_block)?))
+    }
+}
 
 /// The format version of the document store.
 #[derive(
@@ -250,11 +262,8 @@ impl StoreReader {
         }
 
         let compressed_block = self.get_compressed_block(checkpoint)?;
-        let decoded_block = if self.doc_store_version == DocStoreVersion::DictEncoded {
-            CachedBlock::Dict(Arc::new(decode_dict_block(compressed_block.as_slice())?))
-        } else {
-            CachedBlock::Row(self.decompressor.decompress_block(compressed_block)?)
-        };
+        let decoded_block =
+            decode_block(self.doc_store_version, self.decompressor, compressed_block)?;
 
         self.cache.put_into_cache(cache_key, decoded_block.clone());
 
@@ -288,20 +297,7 @@ impl StoreReader {
     pub fn get_document_bytes(&self, doc_id: DocId) -> crate::Result<OwnedBytes> {
         let checkpoint = self.block_checkpoint(doc_id)?;
         let block = self.read_block(&checkpoint)?;
-        self.get_document_bytes_from_block(block, doc_id, &checkpoint)
-    }
-
-    /// Advanced API.
-    ///
-    /// In most cases use [`get_document_bytes`](Self::get_document_bytes).
-    fn get_document_bytes_from_block(
-        &self,
-        block: Block,
-        doc_id: DocId,
-        checkpoint: &Checkpoint,
-    ) -> crate::Result<OwnedBytes> {
-        let doc_pos = doc_id - checkpoint.doc_range.start;
-        self.extract_doc_bytes_from_block(&block, doc_pos)
+        self.extract_doc_bytes_from_block(&block, doc_id - checkpoint.doc_range.start)
     }
 
     fn extract_doc_bytes_from_block(
@@ -310,18 +306,18 @@ impl StoreReader {
         doc_pos: u32,
     ) -> crate::Result<OwnedBytes> {
         match block {
-            CachedBlock::Row(bytes) => {
+            Block::Row(bytes) => {
                 let range = block_read_index(bytes, doc_pos)?;
                 Ok(bytes.slice(range))
             }
-            CachedBlock::Dict(dict_block) => {
+            Block::Dict(dict_block) => {
                 let schema = self.schema.as_ref().ok_or_else(|| {
                     crate::TantivyError::InternalError(
                         "Schema is required to read DictEncoded doc store".to_owned(),
                     )
                 })?;
                 let mut buf = Vec::new();
-                dict_block.materialize_v2_doc(doc_pos as usize, schema, &mut buf)?;
+                dict_block.write_v2_doc(doc_pos as usize, schema, &mut buf)?;
                 Ok(OwnedBytes::new(buf))
             }
         }
@@ -458,23 +454,15 @@ impl StoreReader {
 
         let decompressor = self.decompressor;
         let doc_store_version = self.doc_store_version;
-        let decoded_block = if doc_store_version == DocStoreVersion::DictEncoded {
-            executor
-                .spawn_blocking(move || {
-                    decode_dict_block(compressed_block.as_slice())
-                        .map(|decoded| CachedBlock::Dict(Arc::new(decoded)))
-                })
-                .await
-                .expect("decompression panicked")?
-        } else if decompressor == Decompressor::None {
+        let decoded_block = if doc_store_version != DocStoreVersion::DictEncoded
+            && decompressor == Decompressor::None
+        {
             // No need to offload a no-op to the blocking pool.
-            CachedBlock::Row(decompressor.decompress_block(compressed_block)?)
+            decode_block(doc_store_version, decompressor, compressed_block)?
         } else {
             executor
                 .spawn_blocking(move || {
-                    decompressor
-                        .decompress_block(compressed_block)
-                        .map(CachedBlock::Row)
+                    decode_block(doc_store_version, decompressor, compressed_block)
                 })
                 .await
                 .expect("decompression panicked")?
@@ -493,7 +481,7 @@ impl StoreReader {
     ) -> crate::Result<OwnedBytes> {
         let checkpoint = self.block_checkpoint(doc_id)?;
         let block = self.read_block_async(&checkpoint, executor).await?;
-        self.get_document_bytes_from_block(block, doc_id, &checkpoint)
+        self.extract_doc_bytes_from_block(&block, doc_id - checkpoint.doc_range.start)
     }
 
     /// Fetches a document asynchronously. Async version of [`get`](Self::get).

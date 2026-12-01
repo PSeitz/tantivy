@@ -1,41 +1,37 @@
 //! Dictionary-encoded, shape-grouped columnar document store (`DocStoreVersion::DictEncoded`).
 //!
-//! Each block is self-contained and preserves exact document ID order:
-//! 1. `paths`: flat length-prefixed UTF-8 segment sequences (first segment = top-level field
+//! Each block is self-contained and preserves document order:
+//! 1. `paths`: length-prefixed UTF-8 segment sequences (first segment = top-level field
 //!    name, remaining segments = nested JSON keys).
-//! 2. `shapes`: each shape is a `Vec<u32>` of `col_id`s present in matching documents.
-//! 3. `doc_shape_ids`: `[u32]` mapping each doc in the block to its shape (4-lane + ZSTD).
+//! 2. `shapes`: each shape is a `Vec<u32>` of `path_id`s present in matching documents.
+//! 3. `doc_shape_ids`: `[u32]` mapping each document in the block to its shape (4 byte lanes + ZSTD).
 //! 4. `dict`: one ZSTD-compressed blob of Tantivy-tagged unique values grouped by column.
-//! 5. `doc_vals`: per shape & column, optional `doc_multi_value_counts` (`0` = single value,
-//!    `>= 1` = multi-value count) and `doc_vals` local value IDs (each 4-lane + ZSTD).
+//! 5. `value_ids`: per shape and column, optional `multi_value_counts` (`0` = scalar value,
+//!    `>= 1` = multi-value or JSON array element count) and dictionary `value_ids` (each 4 byte lanes + ZSTD).
 
 mod reader;
 mod writer;
 
-use std::io::{self, Write};
+use std::io;
 
 use common::{BinarySerializable, VInt};
 
 pub(crate) use self::reader::{decode_dict_block, DecodedDictBlock};
-pub(crate) use self::writer::{compress_dict_block, DictEncodedBlockBuilder, RawDictBlock};
+pub(crate) use self::writer::{
+    compress_dict_block, DictEncodedBlockBuilder, UncompressedDictBlock,
+};
 
-const LANE_ALL_ZERO: u8 = 0;
-const LANE_RAW: u8 = 1;
-const LANE_ZSTD: u8 = 2;
-
-const BLOB_RAW: u8 = 0;
+const BLOB_UNCOMPRESSED: u8 = 0;
 const BLOB_ZSTD: u8 = 1;
+const LANE_ALL_ZERO: u8 = 2;
 
-/// Appends one length-prefixed UTF-8 segment to a flattened path byte buffer.
+/// Appends a length-prefixed UTF-8 segment to a path buffer.
 #[inline]
 pub fn encode_path_segment(out: &mut Vec<u8>, segment: &str) {
-    VInt(segment.len() as u64)
-        .serialize(out)
-        .expect("writing to Vec cannot fail");
-    out.extend_from_slice(segment.as_bytes());
+    write_bytes_with_len(segment.as_bytes(), out);
 }
 
-/// Decodes a flattened path byte slice into its UTF-8 segment list.
+/// Decodes length-prefixed UTF-8 segments from an encoded path.
 pub fn decode_path_segments(mut bytes: &[u8]) -> io::Result<Vec<String>> {
     let mut segments = Vec::new();
     while !bytes.is_empty() {
@@ -58,38 +54,36 @@ pub fn decode_path_segments(mut bytes: &[u8]) -> io::Result<Vec<String>> {
     Ok(segments)
 }
 
-/// Compresses a raw byte blob with ZSTD (when `zstd-compression` is enabled and non-empty),
-/// prefixed with a 1-byte codec tag and compressed length.
+/// Writes `data` prefixed with a 1-byte codec and length, ZSTD-compressing when enabled and
+/// smaller than uncompressed.
 pub(crate) fn write_compressed_blob(
     data: &[u8],
     compression_level: Option<i32>,
-    scratch: &mut Vec<u8>,
+    compressed_buf: &mut Vec<u8>,
     out: &mut Vec<u8>,
 ) -> io::Result<()> {
     #[cfg(feature = "zstd-compression")]
     {
         if data.len() >= 16 {
-            super::compression_zstd_block::compress(data, scratch, compression_level)?;
-            if scratch.len() < data.len() {
+            super::compression_zstd_block::compress(data, compressed_buf, compression_level)?;
+            if compressed_buf.len() < data.len() {
                 out.push(BLOB_ZSTD);
-                VInt(scratch.len() as u64).serialize(out)?;
-                out.extend_from_slice(scratch);
+                write_bytes_with_len(compressed_buf, out);
                 return Ok(());
             }
         }
     }
     #[cfg(not(feature = "zstd-compression"))]
-    let _ = (compression_level, scratch);
+    let _ = (compression_level, compressed_buf);
 
-    out.push(BLOB_RAW);
-    VInt(data.len() as u64).serialize(out)?;
-    out.extend_from_slice(data);
+    out.push(BLOB_UNCOMPRESSED);
+    write_bytes_with_len(data, out);
     Ok(())
 }
 
 /// Reads a blob written by [`write_compressed_blob`].
 pub(crate) fn read_compressed_blob(input: &mut &[u8], out: &mut Vec<u8>) -> io::Result<()> {
-    let tag = u8::deserialize(input)?;
+    let codec = u8::deserialize(input)?;
     let len = VInt::deserialize(input)?.0 as usize;
     if input.len() < len {
         return Err(io::Error::new(
@@ -99,8 +93,8 @@ pub(crate) fn read_compressed_blob(input: &mut &[u8], out: &mut Vec<u8>) -> io::
     }
     let payload = &input[..len];
     *input = &input[len..];
-    match tag {
-        BLOB_RAW => {
+    match codec {
+        BLOB_UNCOMPRESSED => {
             out.clear();
             out.extend_from_slice(payload);
             Ok(())
@@ -122,21 +116,21 @@ pub(crate) fn read_compressed_blob(input: &mut &[u8], out: &mut Vec<u8>) -> io::
         }
         other => Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("invalid blob tag {other} in DictEncoded block"),
+            format!("invalid blob codec {other} in DictEncoded block"),
         )),
     }
 }
 
-/// Encodes a `&[u32]` stream by splitting into 4 byte lanes and ZSTD-compressing each lane.
-/// All-zero lanes emit a single tag byte with zero payload.
-pub(crate) fn encode_u32_stream(
+/// Encodes `values` by splitting into 4 byte lanes and ZSTD-compressing each non-zero lane.
+/// All-zero lanes emit `LANE_ALL_ZERO` with no payload.
+pub(crate) fn encode_u32_lanes(
     values: &[u32],
     compression_level: Option<i32>,
     lane_buf: &mut Vec<u8>,
-    zstd_buf: &mut Vec<u8>,
+    compressed_buf: &mut Vec<u8>,
     out: &mut Vec<u8>,
 ) -> io::Result<()> {
-    VInt(values.len() as u64).serialize(out)?;
+    VInt(values.len() as u64).serialize(out).unwrap();
     if values.is_empty() {
         return Ok(());
     }
@@ -144,109 +138,51 @@ pub(crate) fn encode_u32_stream(
     for shift in [0u32, 8, 16, 24] {
         lane_buf.clear();
         lane_buf.reserve(values.len());
-        let mut any_nonzero = false;
+        let mut has_nonzero = false;
         for &val in values {
             let byte = (val >> shift) as u8;
-            any_nonzero |= byte != 0;
+            has_nonzero |= byte != 0;
             lane_buf.push(byte);
         }
-        if !any_nonzero {
+        if !has_nonzero {
             out.push(LANE_ALL_ZERO);
-            continue;
+        } else {
+            write_compressed_blob(lane_buf, compression_level, compressed_buf, out)?;
         }
-        #[cfg(feature = "zstd-compression")]
-        {
-            if lane_buf.len() >= 16 {
-                super::compression_zstd_block::compress(lane_buf, zstd_buf, compression_level)?;
-                if zstd_buf.len() < lane_buf.len() {
-                    out.push(LANE_ZSTD);
-                    VInt(zstd_buf.len() as u64).serialize(out)?;
-                    out.extend_from_slice(zstd_buf);
-                    continue;
-                }
-            }
-        }
-        #[cfg(not(feature = "zstd-compression"))]
-        let _ = (compression_level, &zstd_buf);
-
-        out.push(LANE_RAW);
-        VInt(lane_buf.len() as u64).serialize(out)?;
-        out.extend_from_slice(lane_buf);
     }
     Ok(())
 }
 
-/// Decodes a `Vec<u32>` stream encoded by [`encode_u32_stream`].
-pub(crate) fn decode_u32_stream(input: &mut &[u8], lane_buf: &mut Vec<u8>) -> io::Result<Vec<u32>> {
+/// Decodes a `Vec<u32>` encoded by [`encode_u32_lanes`].
+pub(crate) fn decode_u32_lanes(input: &mut &[u8], lane_buf: &mut Vec<u8>) -> io::Result<Vec<u32>> {
     let count = VInt::deserialize(input)?.0 as usize;
     if count == 0 {
         return Ok(Vec::new());
     }
     let mut values = vec![0u32; count];
     for shift in [0u32, 8, 16, 24] {
-        let tag = u8::deserialize(input)?;
-        match tag {
-            LANE_ALL_ZERO => continue,
-            LANE_RAW => {
-                let len = VInt::deserialize(input)?.0 as usize;
-                if len != count || input.len() < len {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "invalid raw lane length in DictEncoded u32 stream",
-                    ));
-                }
-                for (dst, &byte) in values.iter_mut().zip(&input[..len]) {
-                    *dst |= (byte as u32) << shift;
-                }
-                *input = &input[len..];
-            }
-            LANE_ZSTD => {
-                let len = VInt::deserialize(input)?.0 as usize;
-                if input.len() < len {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "truncated zstd lane in DictEncoded u32 stream",
-                    ));
-                }
-                let compressed = &input[..len];
-                *input = &input[len..];
-                #[cfg(feature = "zstd-compression")]
-                {
-                    super::compression_zstd_block::decompress(compressed, lane_buf)?;
-                    if lane_buf.len() != count {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "decompressed lane length mismatch in DictEncoded u32 stream",
-                        ));
-                    }
-                    for (dst, &byte) in values.iter_mut().zip(lane_buf.iter()) {
-                        *dst |= (byte as u32) << shift;
-                    }
-                }
-                #[cfg(not(feature = "zstd-compression"))]
-                {
-                    let _ = (compressed, &lane_buf);
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "zstd-compression feature is required to decode DictEncoded u32 lane",
-                    ));
-                }
-            }
-            other => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid lane tag {other} in DictEncoded u32 stream"),
-                ));
-            }
+        if input.first() == Some(&LANE_ALL_ZERO) {
+            *input = &input[1..];
+            continue;
+        }
+        read_compressed_blob(input, lane_buf)?;
+        if lane_buf.len() != count {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "lane length mismatch in DictEncoded u32 lanes",
+            ));
+        }
+        for (dst, &byte) in values.iter_mut().zip(lane_buf.iter()) {
+            *dst |= (byte as u32) << shift;
         }
     }
     Ok(values)
 }
 
 #[inline]
-pub(crate) fn write_bytes_with_len(bytes: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
-    VInt(bytes.len() as u64).serialize(out)?;
-    out.write_all(bytes)
+pub(crate) fn write_bytes_with_len(bytes: &[u8], out: &mut Vec<u8>) {
+    VInt(bytes.len() as u64).serialize(out).unwrap();
+    out.extend_from_slice(bytes);
 }
 
 #[cfg(test)]
@@ -263,6 +199,16 @@ mod tests {
     };
     use crate::store::{Compressor, DocStoreVersion, StoreReader, StoreWriter};
     use crate::{Index, IndexSettings, Term};
+
+    fn stored_json(doc: &TantivyDocument, schema: &Schema) -> String {
+        let mut stored = TantivyDocument::default();
+        for (field, val) in doc.iter_fields_and_values() {
+            if schema.get_field_entry(field).is_stored() {
+                stored.add_field_value(field, val);
+            }
+        }
+        stored.to_json(schema)
+    }
 
     fn roundtrip_docs(docs: &[TantivyDocument], schema: &Schema, block_size: usize) {
         for dedicated_thread in [false, true] {
@@ -294,15 +240,9 @@ mod tests {
 
             for (doc_id, expected) in docs.iter().enumerate() {
                 let actual: TantivyDocument = reader.get(doc_id as u32).unwrap();
-                let mut expected_stored = TantivyDocument::default();
-                for (field, val) in expected.iter_fields_and_values() {
-                    if schema.get_field_entry(field).is_stored() {
-                        expected_stored.add_field_value(field, val);
-                    }
-                }
                 assert_eq!(
                     actual.to_json(schema),
-                    expected_stored.to_json(schema),
+                    stored_json(expected, schema),
                     "mismatch at doc_id={doc_id} (dedicated_thread={dedicated_thread})"
                 );
             }
@@ -311,15 +251,9 @@ mod tests {
                 reader.iter(None).collect::<crate::Result<_>>().unwrap();
             assert_eq!(iter_docs.len(), docs.len());
             for (doc_id, (actual, expected)) in iter_docs.iter().zip(docs.iter()).enumerate() {
-                let mut expected_stored = TantivyDocument::default();
-                for (field, val) in expected.iter_fields_and_values() {
-                    if schema.get_field_entry(field).is_stored() {
-                        expected_stored.add_field_value(field, val);
-                    }
-                }
                 assert_eq!(
                     actual.to_json(schema),
-                    expected_stored.to_json(schema),
+                    stored_json(expected, schema),
                     "iter mismatch at doc_id={doc_id}"
                 );
             }
@@ -393,158 +327,8 @@ mod tests {
             docs.push(doc);
         }
 
-        // Small block size forces multiple blocks + high-cardinality cutoff check.
+        // Small block size forces multiple blocks and triggers deduplication cutoff.
         roundtrip_docs(&docs, &schema, 4_096);
-    }
-
-    #[test]
-    fn test_dict_encoded_custom_document_fast_path() {
-        let mut builder = Schema::builder();
-        let f_service = builder.add_text_field("service", STRING | STORED);
-        let f_body = builder.add_text_field("body", TEXT | STORED);
-        let f_dynamic = builder.add_json_field("_dynamic", STORED);
-        let f_empty = builder.add_json_field("empty_json", STORED);
-        let schema = builder.build();
-
-        struct FastDoc {
-            paths: Vec<Vec<u8>>,
-            fields: Vec<(Field, OwnedValue)>,
-            service: String,
-            body: String,
-            pod: String,
-            tags: Vec<String>,
-            force_fallback: bool,
-        }
-
-        impl Document for FastDoc {
-            type Value<'a> = &'a OwnedValue;
-            type FieldsValuesIter<'a> = std::iter::Map<
-                std::slice::Iter<'a, (Field, OwnedValue)>,
-                fn(&'a (Field, OwnedValue)) -> (Field, &'a OwnedValue),
-            >;
-
-            const FIELDS_SORTED: bool = true;
-
-            fn iter_fields_and_values(&self) -> Self::FieldsValuesIter<'_> {
-                self.fields.iter().map(|(f, v)| (*f, v))
-            }
-
-            fn resolve_stored_path(&self, path_id: u32) -> Option<&[u8]> {
-                self.paths.get(path_id as usize).map(Vec::as_slice)
-            }
-
-            fn for_each_stored_path(
-                &self,
-                _schema: &Schema,
-                f: &mut impl FnMut(u32, PathItem<'_>),
-            ) -> bool {
-                f(0, PathItem::Leaf(ReferenceValueLeaf::Str(&self.service)));
-                if self.force_fallback {
-                    // Simulate mid-doc fallback
-                    return false;
-                }
-                f(1, PathItem::Leaf(ReferenceValueLeaf::Str(&self.body)));
-                f(4, PathItem::EmptyObject);
-                f(2, PathItem::Leaf(ReferenceValueLeaf::Str(&self.pod)));
-                f(3, PathItem::Array(self.tags.len()));
-                for tag in &self.tags {
-                    f(3, PathItem::Leaf(ReferenceValueLeaf::Str(tag)));
-                }
-                f(5, PathItem::EmptyObject);
-                true
-            }
-        }
-
-        let mut p0 = Vec::new();
-        encode_path_segment(&mut p0, "service");
-        let mut p1 = Vec::new();
-        encode_path_segment(&mut p1, "body");
-        let mut p2 = Vec::new();
-        encode_path_segment(&mut p2, "_dynamic");
-        encode_path_segment(&mut p2, "attrs");
-        encode_path_segment(&mut p2, "pod");
-        let mut p3 = Vec::new();
-        encode_path_segment(&mut p3, "_dynamic");
-        encode_path_segment(&mut p3, "tags");
-        let mut p4 = Vec::new();
-        encode_path_segment(&mut p4, "_dynamic");
-        encode_path_segment(&mut p4, "ScopeAttributes");
-        let mut p5 = Vec::new();
-        encode_path_segment(&mut p5, "empty_json");
-        let paths = vec![p0, p1, p2, p3, p4, p5];
-
-        let mut fast_docs = Vec::new();
-        let mut expected_docs = Vec::new();
-        for i in 0..100 {
-            let service = format!("svc-{}", i % 3);
-            let body = format!("message number {i}");
-            let pod = format!("pod-{}", i % 4);
-            let tags = if i % 3 == 0 {
-                vec![]
-            } else if i % 3 == 1 {
-                vec!["solo".to_string()]
-            } else {
-                vec!["a".to_string(), "b".to_string()]
-            };
-
-            let mut expected = TantivyDocument::default();
-            expected.add_text(f_service, &service);
-            expected.add_text(f_body, &body);
-            let dyn_obj = json!({
-                "attrs": { "pod": pod },
-                "tags": tags,
-                "ScopeAttributes": {},
-            });
-            let dyn_val = OwnedValue::from(dyn_obj);
-            let empty_val = OwnedValue::from(json!({}));
-            expected.add_field_value(f_dynamic, &dyn_val);
-            expected.add_field_value(f_empty, &empty_val);
-
-            let fields = vec![
-                (f_service, OwnedValue::Str(service.clone())),
-                (f_body, OwnedValue::Str(body.clone())),
-                (f_dynamic, dyn_val),
-                (f_empty, empty_val),
-            ];
-            fast_docs.push(FastDoc {
-                paths: paths.clone(),
-                fields,
-                service,
-                body,
-                pod,
-                tags,
-                force_fallback: i % 11 == 0,
-            });
-            expected_docs.push(expected);
-        }
-
-        let settings = IndexSettings {
-            docstore_version: DocStoreVersion::DictEncoded,
-            docstore_blocksize: 4_096,
-            ..Default::default()
-        };
-        let index = Index::builder()
-            .schema(schema.clone())
-            .settings(settings)
-            .create_in_ram()
-            .unwrap();
-        let mut writer = crate::SingleSegmentIndexWriter::new(index, 15_000_000).unwrap();
-        for doc in fast_docs {
-            writer.add_document(doc).unwrap();
-        }
-        let index = writer.finalize().unwrap();
-
-        let reader = index.reader().unwrap();
-        let searcher = reader.searcher();
-        assert_eq!(searcher.num_docs(), expected_docs.len() as u64);
-        for seg_reader in searcher.segment_readers() {
-            let store = seg_reader.get_store_reader(4).unwrap();
-            assert_eq!(store.doc_store_version(), DocStoreVersion::DictEncoded);
-            for (doc_id, expected) in expected_docs.iter().enumerate() {
-                let actual: TantivyDocument = store.get(doc_id as u32).unwrap();
-                assert_eq!(actual.to_json(&schema), expected.to_json(&schema));
-            }
-        }
     }
 
     #[test]
@@ -612,12 +396,13 @@ mod tests {
     }
 
     #[test]
-    fn test_dict_encoded_same_shape_direct_and_rollback() {
+    fn test_dict_encoded_stored_paths() {
         let mut builder = Schema::builder();
         let f_service = builder.add_text_field("service", STRING | STORED);
         let f_body = builder.add_text_field("body", TEXT | STORED);
         let f_extra = builder.add_text_field("extra", STRING | STORED);
         let f_dyn = builder.add_json_field("_dynamic", STORED);
+        let f_empty = builder.add_json_field("empty_json", STORED);
         let schema = builder.build();
 
         let make_path = |segs: &[&str]| {
@@ -633,22 +418,23 @@ mod tests {
             make_path(&["extra"]),             // 2
             make_path(&["_dynamic", "scope"]), // 3
             make_path(&["_dynamic", "tags"]),  // 4
+            make_path(&["empty_json"]),        // 5
         ];
 
-        struct DirectDoc {
-            paths: Vec<Vec<u8>>,
-            fields: Vec<(Field, OwnedValue)>,
-            items: Vec<(u32, DirectItem)>,
-            fallback_after: Option<usize>,
-        }
-
-        enum DirectItem {
+        enum TestItem {
             Str(String),
             EmptyObj,
             Array(Vec<String>),
         }
 
-        impl Document for DirectDoc {
+        struct StoredPathDoc {
+            paths: Vec<Vec<u8>>,
+            fields: Vec<(Field, OwnedValue)>,
+            items: Vec<(u32, TestItem)>,
+            fallback_after: Option<usize>,
+        }
+
+        impl Document for StoredPathDoc {
             type Value<'a> = &'a OwnedValue;
             type FieldsValuesIter<'a> = std::iter::Map<
                 std::slice::Iter<'a, (Field, OwnedValue)>,
@@ -665,21 +451,21 @@ mod tests {
                 self.paths.get(path_id as usize).map(Vec::as_slice)
             }
 
-            fn for_each_stored_path(
-                &self,
+            fn for_each_stored_path<'a>(
+                &'a self,
                 _schema: &Schema,
-                emit: &mut impl FnMut(u32, PathItem<'_>),
+                emit: &mut impl FnMut(u32, PathItem<'a>),
             ) -> bool {
                 for (idx, (path_id, item)) in self.items.iter().enumerate() {
                     if self.fallback_after == Some(idx) {
                         return false;
                     }
                     match item {
-                        DirectItem::Str(s) => {
+                        TestItem::Str(s) => {
                             emit(*path_id, PathItem::Leaf(ReferenceValueLeaf::Str(s)))
                         }
-                        DirectItem::EmptyObj => emit(*path_id, PathItem::EmptyObject),
-                        DirectItem::Array(elems) => {
+                        TestItem::EmptyObj => emit(*path_id, PathItem::EmptyObject),
+                        TestItem::Array(elems) => {
                             emit(*path_id, PathItem::Array(elems.len()));
                             for elem in elems {
                                 emit(*path_id, PathItem::Leaf(ReferenceValueLeaf::Str(elem)));
@@ -693,8 +479,8 @@ mod tests {
 
         let mut docs = Vec::new();
         let mut expected = Vec::new();
-        // 150 docs crossing HIGH_CARD_CHECK_THRESHOLD (64) on `body`, with shape transitions
-        // (shorter, longer, duplicate multi-value, non-empty array, mid-doc fallback).
+        // 150 docs crossing DEDUP_CHECK_MIN_UNIQUE (64) on `body`, exercising shape
+        // transitions, empty/single/multi arrays, empty objects, multi-value fields, and fallback.
         for i in 0..150usize {
             let service = format!("svc-{}", i % 3);
             let body = format!("unique-body-message-{i:04}");
@@ -706,56 +492,64 @@ mod tests {
                 (f_service, OwnedValue::Str(service.clone())),
                 (f_body, OwnedValue::Str(body.clone())),
             ];
-            let mut items = vec![(0, DirectItem::Str(service)), (1, DirectItem::Str(body))];
+            let mut items = vec![(0, TestItem::Str(service)), (1, TestItem::Str(body))];
             let mut fallback_after = None;
 
             match i {
-                // Shorter than previous shape (missing `_dynamic.scope`).
+                // Shorter shape (no `_dynamic`).
                 10 | 80 => {}
-                // Longer than previous shape (adds `extra`).
+                // Longer shape (adds `extra` and root `empty_json`).
                 11 | 81 => {
                     exp.add_text(f_extra, "ex");
-                    fields.push((f_extra, OwnedValue::Str("ex".to_string())));
-                    items.push((2, DirectItem::Str("ex".to_string())));
+                    fields.push((f_extra, OwnedValue::Str("ex".into())));
+                    items.push((2, TestItem::Str("ex".into())));
                     let dyn_val = OwnedValue::from(json!({ "scope": {} }));
+                    let empty_val = OwnedValue::from(json!({}));
                     exp.add_field_value(f_dyn, &dyn_val);
+                    exp.add_field_value(f_empty, &empty_val);
                     fields.push((f_dyn, dyn_val));
-                    items.push((3, DirectItem::EmptyObj));
+                    fields.push((f_empty, empty_val));
+                    items.push((3, TestItem::EmptyObj));
+                    items.push((5, TestItem::EmptyObj));
                 }
                 // Multi-value duplicate column on `extra`.
                 12 | 82 => {
                     exp.add_text(f_extra, "a");
                     exp.add_text(f_extra, "b");
-                    fields.push((f_extra, OwnedValue::Str("a".to_string())));
-                    fields.push((f_extra, OwnedValue::Str("b".to_string())));
-                    items.push((2, DirectItem::Str("a".to_string())));
-                    items.push((2, DirectItem::Str("b".to_string())));
+                    fields.push((f_extra, OwnedValue::Str("a".into())));
+                    fields.push((f_extra, OwnedValue::Str("b".into())));
+                    items.push((2, TestItem::Str("a".into())));
+                    items.push((2, TestItem::Str("b".into())));
                 }
-                // Non-empty array aborts direct mode after matching prefix.
-                13 | 83 => {
-                    let dyn_val = OwnedValue::from(json!({ "scope": {}, "tags": ["t1", "t2"] }));
+                // Empty, single-element, and multi-element arrays.
+                13 | 15 | 16 | 83 => {
+                    let tags: Vec<String> = match i {
+                        15 => vec![],
+                        16 => vec!["solo".into()],
+                        _ => vec!["t1".into(), "t2".into()],
+                    };
+                    let dyn_val = OwnedValue::from(json!({ "scope": {}, "tags": tags }));
                     exp.add_field_value(f_dyn, &dyn_val);
                     fields.push((f_dyn, dyn_val));
-                    items.push((3, DirectItem::EmptyObj));
-                    items.push((4, DirectItem::Array(vec!["t1".into(), "t2".into()])));
+                    items.push((3, TestItem::EmptyObj));
+                    items.push((4, TestItem::Array(tags)));
                 }
-                // Mid-doc fallback after matching columns 0 and 1 (tests high-card rollback!).
+                // Mid-doc fallback after emitting columns 0 and 1.
                 14 | 84 => {
                     let dyn_val = OwnedValue::from(json!({ "scope": {} }));
                     exp.add_field_value(f_dyn, &dyn_val);
                     fields.push((f_dyn, dyn_val));
-                    items.push((3, DirectItem::EmptyObj));
+                    items.push((3, TestItem::EmptyObj));
                     fallback_after = Some(2);
                 }
-                // Default same-shape docs hitting the direct streaming path.
                 _ => {
                     let dyn_val = OwnedValue::from(json!({ "scope": {} }));
                     exp.add_field_value(f_dyn, &dyn_val);
                     fields.push((f_dyn, dyn_val));
-                    items.push((3, DirectItem::EmptyObj));
+                    items.push((3, TestItem::EmptyObj));
                 }
             }
-            docs.push(DirectDoc {
+            docs.push(StoredPathDoc {
                 paths: paths.clone(),
                 fields,
                 items,
@@ -764,7 +558,6 @@ mod tests {
             expected.push(exp);
         }
 
-        // Large block size so all 150 docs stay in ONE block and cross the high-card threshold.
         let settings = IndexSettings {
             docstore_version: DocStoreVersion::DictEncoded,
             docstore_blocksize: 256 * 1024,
@@ -784,6 +577,7 @@ mod tests {
         let searcher = reader.searcher();
         let seg_reader = &searcher.segment_readers()[0];
         let store = seg_reader.get_store_reader(4).unwrap();
+        assert_eq!(store.doc_store_version(), DocStoreVersion::DictEncoded);
         for (doc_id, exp) in expected.iter().enumerate() {
             let actual: TantivyDocument = store.get(doc_id as u32).unwrap();
             assert_eq!(
