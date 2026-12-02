@@ -1,15 +1,13 @@
-//! Dictionary-encoded, shape-grouped columnar document store (`DocStoreVersion::DictEncoded`).
+//! Block-global dictionary-encoded, columnar document store (`DocStoreVersion::DictEncoded`).
 //!
 //! Each block is self-contained and preserves document order:
-//! 1. `paths`: length-prefixed UTF-8 segment sequences (first segment = top-level field name,
-//!    remaining segments = nested JSON keys).
-//! 2. `shapes`: each shape is a `Vec<u32>` of `path_id`s present in matching documents.
-//! 3. `doc_shape_ids`: `[u32]` mapping each document in the block to its shape (4 byte lanes +
-//!    ZSTD).
-//! 4. `dict`: one ZSTD-compressed blob of Tantivy-tagged unique values grouped by column.
-//! 5. `value_ids`: per shape and column, optional `multi_value_counts` (`0` = scalar value, `>= 1`
-//!    = multi-value or JSON array element count) and dictionary `value_ids` (each 4 byte lanes +
-//!    ZSTD).
+//! 1. `meta` (ZSTD blob): LCP-coded field paths, delta-coded document shapes, per-document shape
+//!    IDs, per-path value counts and multi-value flags, and the unique value count.
+//! 2. `dict` (ZSTD blob): self-delimiting Tantivy V2 unique values grouped by their first path ID.
+//! 3. `value_ids` (4 byte lanes + ZSTD): column-major dictionary value IDs, continuously
+//!    zigzag-delta coded.
+//! 4. `multi_value_counts` (4 byte lanes + ZSTD): per-row counts (`0` = scalar, `>= 1` =
+//!    multi-value or JSON array element count) for paths that contain multi-values.
 
 mod reader;
 mod writer;
@@ -56,135 +54,204 @@ pub fn decode_path_segments(mut bytes: &[u8]) -> io::Result<Vec<String>> {
     Ok(segments)
 }
 
-/// Writes `data` prefixed with a 1-byte codec and length, ZSTD-compressing when enabled and
-/// smaller than uncompressed.
-pub(crate) fn write_compressed_blob(
-    data: &[u8],
-    compression_level: Option<i32>,
-    compressed_buf: &mut Vec<u8>,
-    out: &mut Vec<u8>,
-) -> io::Result<()> {
+/// Compresses blobs and 4-lane `u32` arrays using a single reused ZSTD compressor context.
+pub(crate) struct BlobCompressor {
     #[cfg(feature = "zstd-compression")]
-    {
-        if data.len() >= 16 {
-            super::compression_zstd_block::compress(data, compressed_buf, compression_level)?;
-            if compressed_buf.len() < data.len() {
-                out.push(BLOB_ZSTD);
-                write_bytes_with_len(compressed_buf, out);
-                return Ok(());
-            }
-        }
-    }
-    #[cfg(not(feature = "zstd-compression"))]
-    let _ = (compression_level, compressed_buf);
-
-    out.push(BLOB_UNCOMPRESSED);
-    write_bytes_with_len(data, out);
-    Ok(())
+    zstd: zstd::bulk::Compressor<'static>,
+    #[cfg(feature = "zstd-compression")]
+    compressed_buf: Vec<u8>,
 }
 
-/// Reads a blob written by [`write_compressed_blob`].
-pub(crate) fn read_compressed_blob(input: &mut &[u8], out: &mut Vec<u8>) -> io::Result<()> {
-    let codec = u8::deserialize(input)?;
-    let len = VInt::deserialize(input)?.0 as usize;
-    if input.len() < len {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "truncated blob in DictEncoded block",
-        ));
-    }
-    let payload = &input[..len];
-    *input = &input[len..];
-    match codec {
-        BLOB_UNCOMPRESSED => {
-            out.clear();
-            out.extend_from_slice(payload);
-            Ok(())
-        }
-        BLOB_ZSTD => {
+impl BlobCompressor {
+    pub(crate) fn new(compression_level: Option<i32>) -> io::Result<Self> {
+        #[cfg(not(feature = "zstd-compression"))]
+        let _ = compression_level;
+        Ok(Self {
             #[cfg(feature = "zstd-compression")]
-            {
-                super::compression_zstd_block::decompress(payload, out)
-            }
-            #[cfg(not(feature = "zstd-compression"))]
-            {
-                let _ = (payload, out);
-                Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "zstd-compression feature is required to read ZSTD-compressed DictEncoded \
-                     blocks",
-                ))
+            zstd: zstd::bulk::Compressor::new(
+                compression_level.unwrap_or(zstd::DEFAULT_COMPRESSION_LEVEL),
+            )?,
+            #[cfg(feature = "zstd-compression")]
+            compressed_buf: Vec::new(),
+        })
+    }
+
+    /// Writes `data` prefixed with a 1-byte codec and length, ZSTD-compressing when enabled and
+    /// smaller than uncompressed.
+    pub(crate) fn write_blob(&mut self, data: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+        #[cfg(feature = "zstd-compression")]
+        {
+            if data.len() >= 16 {
+                self.compressed_buf.clear();
+                self.compressed_buf
+                    .reserve(zstd::zstd_safe::compress_bound(data.len()));
+                self.zstd
+                    .compress_to_buffer(data, &mut self.compressed_buf)?;
+                if self.compressed_buf.len() < data.len() {
+                    out.push(BLOB_ZSTD);
+                    VInt(data.len() as u64).serialize(out).unwrap();
+                    write_bytes_with_len(&self.compressed_buf, out);
+                    return Ok(());
+                }
             }
         }
-        other => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("invalid blob codec {other} in DictEncoded block"),
-        )),
-    }
-}
 
-/// Encodes `values` by splitting into 4 byte lanes and ZSTD-compressing each non-zero lane.
-/// All-zero lanes emit `LANE_ALL_ZERO` with no payload.
-pub(crate) fn encode_u32_lanes(
-    values: &[u32],
-    compression_level: Option<i32>,
-    lane_buf: &mut Vec<u8>,
-    compressed_buf: &mut Vec<u8>,
-    out: &mut Vec<u8>,
-) -> io::Result<()> {
-    VInt(values.len() as u64).serialize(out).unwrap();
-    if values.is_empty() {
-        return Ok(());
+        out.push(BLOB_UNCOMPRESSED);
+        write_bytes_with_len(data, out);
+        Ok(())
     }
 
-    for shift in [0u32, 8, 16, 24] {
-        lane_buf.clear();
-        lane_buf.reserve(values.len());
-        let mut has_nonzero = false;
+    /// Encodes `values` by splitting into 4 byte lanes and ZSTD-compressing each non-zero lane.
+    /// All-zero lanes emit `LANE_ALL_ZERO` with no payload.
+    pub(crate) fn write_u32_lanes(
+        &mut self,
+        values: &[u32],
+        lane_buf: &mut Vec<u8>,
+        out: &mut Vec<u8>,
+    ) -> io::Result<()> {
+        VInt(values.len() as u64).serialize(out).unwrap();
+        if values.is_empty() {
+            return Ok(());
+        }
+
+        let mut or_all = 0u32;
         for &val in values {
-            let byte = (val >> shift) as u8;
-            has_nonzero |= byte != 0;
-            lane_buf.push(byte);
+            or_all |= val;
         }
-        if !has_nonzero {
-            out.push(LANE_ALL_ZERO);
-        } else {
-            write_compressed_blob(lane_buf, compression_level, compressed_buf, out)?;
+
+        for shift in [0u32, 8, 16, 24] {
+            if ((or_all >> shift) & 0xff) == 0 {
+                out.push(LANE_ALL_ZERO);
+                continue;
+            }
+            lane_buf.clear();
+            lane_buf.reserve(values.len());
+            for &val in values {
+                lane_buf.push((val >> shift) as u8);
+            }
+            self.write_blob(lane_buf, out)?;
         }
+        Ok(())
     }
-    Ok(())
 }
 
-/// Decodes a `Vec<u32>` encoded by [`encode_u32_lanes`].
-pub(crate) fn decode_u32_lanes(input: &mut &[u8], lane_buf: &mut Vec<u8>) -> io::Result<Vec<u32>> {
-    let count = VInt::deserialize(input)?.0 as usize;
-    if count == 0 {
-        return Ok(Vec::new());
+/// Decompresses blobs and 4-lane `u32` arrays using a single reused ZSTD decompressor context.
+pub(crate) struct BlobDecompressor {
+    #[cfg(feature = "zstd-compression")]
+    zstd: zstd::bulk::Decompressor<'static>,
+}
+
+impl BlobDecompressor {
+    pub(crate) fn new() -> io::Result<Self> {
+        Ok(Self {
+            #[cfg(feature = "zstd-compression")]
+            zstd: zstd::bulk::Decompressor::new()?,
+        })
     }
-    let mut values = vec![0u32; count];
-    for shift in [0u32, 8, 16, 24] {
-        if input.first() == Some(&LANE_ALL_ZERO) {
-            *input = &input[1..];
-            continue;
-        }
-        read_compressed_blob(input, lane_buf)?;
-        if lane_buf.len() != count {
-            return Err(io::Error::new(
+
+    /// Reads a blob written by [`BlobCompressor::write_blob`].
+    pub(crate) fn read_blob(&mut self, input: &mut &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+        let codec = u8::deserialize(input)?;
+        match codec {
+            BLOB_UNCOMPRESSED => {
+                let len = VInt::deserialize(input)?.0 as usize;
+                if input.len() < len {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "truncated blob in DictEncoded block",
+                    ));
+                }
+                out.clear();
+                out.extend_from_slice(&input[..len]);
+                *input = &input[len..];
+                Ok(())
+            }
+            BLOB_ZSTD => {
+                let uncompressed_len = VInt::deserialize(input)?.0 as usize;
+                let compressed_len = VInt::deserialize(input)?.0 as usize;
+                if input.len() < compressed_len {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "truncated ZSTD blob in DictEncoded block",
+                    ));
+                }
+                let payload = &input[..compressed_len];
+                *input = &input[compressed_len..];
+                #[cfg(feature = "zstd-compression")]
+                {
+                    out.clear();
+                    out.reserve(uncompressed_len);
+                    let written = self.zstd.decompress_to_buffer(payload, out)?;
+                    if written != uncompressed_len {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "decompressed length mismatch in DictEncoded block",
+                        ));
+                    }
+                    Ok(())
+                }
+                #[cfg(not(feature = "zstd-compression"))]
+                {
+                    let _ = (uncompressed_len, payload, out);
+                    Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "zstd-compression feature is required to read ZSTD-compressed DictEncoded \
+                         blocks",
+                    ))
+                }
+            }
+            other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "lane length mismatch in DictEncoded u32 lanes",
-            ));
-        }
-        for (dst, &byte) in values.iter_mut().zip(lane_buf.iter()) {
-            *dst |= (byte as u32) << shift;
+                format!("invalid blob codec {other} in DictEncoded block"),
+            )),
         }
     }
-    Ok(values)
+
+    /// Decodes a `Vec<u32>` encoded by [`BlobCompressor::write_u32_lanes`].
+    pub(crate) fn read_u32_lanes(
+        &mut self,
+        input: &mut &[u8],
+        lane_buf: &mut Vec<u8>,
+    ) -> io::Result<Vec<u32>> {
+        let count = VInt::deserialize(input)?.0 as usize;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut values = vec![0u32; count];
+        for shift in [0u32, 8, 16, 24] {
+            if input.first() == Some(&LANE_ALL_ZERO) {
+                *input = &input[1..];
+                continue;
+            }
+            self.read_blob(input, lane_buf)?;
+            if lane_buf.len() != count {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "lane length mismatch in DictEncoded u32 lanes",
+                ));
+            }
+            for (dst, &byte) in values.iter_mut().zip(lane_buf.iter()) {
+                *dst |= (byte as u32) << shift;
+            }
+        }
+        Ok(values)
+    }
 }
 
 #[inline]
 pub(crate) fn write_bytes_with_len(bytes: &[u8], out: &mut Vec<u8>) {
     VInt(bytes.len() as u64).serialize(out).unwrap();
     out.extend_from_slice(bytes);
+}
+
+#[inline]
+pub(crate) fn zigzag_encode(delta: i32) -> u32 {
+    ((delta << 1) ^ (delta >> 31)) as u32
+}
+
+#[inline]
+pub(crate) fn zigzag_decode(encoded: u32) -> i32 {
+    ((encoded >> 1) as i32) ^ -((encoded & 1) as i32)
 }
 
 #[cfg(test)]
@@ -195,7 +262,7 @@ mod tests {
 
     use super::*;
     use crate::directory::{Directory, RamDirectory};
-    use crate::schema::document::{Document, PathItem, ReferenceValueLeaf};
+    use crate::schema::document::{Document, PathItem, ReferenceValue, ReferenceValueLeaf};
     use crate::schema::{
         Field, OwnedValue, Schema, TantivyDocument, Value, INDEXED, STORED, STRING, TEXT,
     };
@@ -205,7 +272,12 @@ mod tests {
     fn stored_json(doc: &TantivyDocument, schema: &Schema) -> String {
         let mut stored = TantivyDocument::default();
         for (field, val) in doc.iter_fields_and_values() {
-            if schema.get_field_entry(field).is_stored() {
+            if !schema.get_field_entry(field).is_stored() {
+                continue;
+            }
+            if let ReferenceValue::Leaf(ReferenceValueLeaf::PreTokStr(pt)) = val.as_value() {
+                stored.add_text(field, &pt.text);
+            } else {
                 stored.add_field_value(field, val);
             }
         }
@@ -588,5 +660,60 @@ mod tests {
                 "doc_id={doc_id}"
             );
         }
+    }
+
+    #[test]
+    fn test_dict_encoded_all_value_types() {
+        use std::net::Ipv6Addr;
+
+        use crate::schema::Facet;
+        use crate::tokenizer::PreTokenizedString;
+        use crate::DateTime;
+
+        let mut builder = Schema::builder();
+        let f_text = builder.add_text_field("text", STORED);
+        let f_u64 = builder.add_u64_field("u64", STORED);
+        let f_i64 = builder.add_i64_field("i64", STORED);
+        let f_f64 = builder.add_f64_field("f64", STORED);
+        let f_bool = builder.add_bool_field("bool", STORED);
+        let f_date = builder.add_date_field("date", STORED);
+        let f_bytes = builder.add_bytes_field("bytes", STORED);
+        let f_ip = builder.add_ip_addr_field("ip", STORED);
+        let f_facet = builder.add_facet_field("facet", STORED);
+        let f_json = builder.add_json_field("json", STORED);
+        let schema = builder.build();
+
+        let mut docs = Vec::new();
+        for i in 0..8u64 {
+            let mut doc = TantivyDocument::default();
+            doc.add_pre_tokenized_text(
+                f_text,
+                PreTokenizedString {
+                    text: format!("pretok-{}", i % 3),
+                    tokens: Vec::new(),
+                },
+            );
+            doc.add_u64(f_u64, i * 10);
+            doc.add_i64(f_i64, -(i as i64) * 7);
+            doc.add_f64(f_f64, (i as f64) * 0.25);
+            doc.add_bool(f_bool, i % 2 == 0);
+            doc.add_date(
+                f_date,
+                DateTime::from_timestamp_secs(1_700_000_000 + i as i64),
+            );
+            doc.add_bytes(f_bytes, &[0u8, i as u8, 255u8]);
+            doc.add_ip_addr(f_ip, Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, i as u16));
+            doc.add_facet(f_facet, Facet::from(&format!("/cat/sub{}", i % 2)));
+            doc.add_field_value(
+                f_json,
+                &OwnedValue::from(json!({
+                    "null_val": null,
+                    "nested": [{"k": i}, []],
+                })),
+            );
+            docs.push(doc);
+        }
+
+        roundtrip_docs(&docs, &schema, 256);
     }
 }
