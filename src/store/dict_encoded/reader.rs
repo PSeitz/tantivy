@@ -3,230 +3,293 @@ use std::io;
 
 use common::{BinarySerializable, VInt};
 
-use super::{decode_path_segments, decode_u32_lanes, read_compressed_blob};
+use super::{decode_path_segments, zigzag_decode, BlobDecompressor};
 use crate::schema::document::type_codes;
 use crate::schema::{Field, Schema};
 
-/// A decoded `DocStoreVersion::DictEncoded` block cached in `StoreReader`.
+/// Decoded in-memory representation of a `DocStoreVersion::DictEncoded` block.
+///
+/// Value IDs and multi-value counts are transposed to document-major order on decode so
+/// [`write_v2_doc`](Self::write_v2_doc) reads each document from one contiguous slice.
 pub(crate) struct DecodedDictBlock {
     path_segments: Vec<Vec<String>>,
-    shapes: Vec<DecodedShape>,
+    path_has_multi_values: Vec<bool>,
+    shapes: Vec<Vec<u32>>,
     doc_shape_ids: Vec<u32>,
-    /// Row index of each document within its shape.
-    doc_row_in_shape: Vec<u32>,
-}
-
-struct DecodedShape {
-    path_ids: Vec<u32>,
-    columns: Vec<DecodedColumn>,
-}
-
-struct DecodedColumn {
     dict_bytes: Vec<u8>,
-    /// Byte start offsets in `dict_bytes`, with a trailing sentinel equal to `dict_bytes.len()`.
+    /// Start byte offset in `dict_bytes` for each unique value, plus a sentinel end offset.
     dict_offsets: Vec<u32>,
-    value_ids: Vec<u32>,
-    /// `None` when every row in the shape has a single scalar value (`multi_value_count == 0`).
-    /// When `Some`, `row_value_offsets[row]` is the starting index in `value_ids` for `row`.
-    multi_value_counts: Option<Vec<u32>>,
-    row_value_offsets: Vec<u32>,
+    doc_value_ids: Vec<u32>,
+    doc_value_starts: Vec<u32>,
+    doc_multi_value_counts: Vec<u32>,
+    doc_multi_value_starts: Vec<u32>,
 }
 
-impl DecodedColumn {
+impl DecodedDictBlock {
     #[inline]
-    fn dict_value_bytes(&self, value_id: u32) -> io::Result<&[u8]> {
+    fn dict_value_bytes(&self, value_id: u32) -> &[u8] {
         let idx = value_id as usize;
-        if idx + 1 >= self.dict_offsets.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("DictEncoded value_id {value_id} out of range"),
-            ));
-        }
         let start = self.dict_offsets[idx] as usize;
         let end = self.dict_offsets[idx + 1] as usize;
-        Ok(&self.dict_bytes[start..end])
+        &self.dict_bytes[start..end]
     }
+}
 
-    /// Returns `(multi_value_count, value_ids)` for `row`.
-    /// `multi_value_count == 0` indicates a scalar value (`value_ids.len() == 1`).
-    /// `multi_value_count >= 1` indicates a multi-value field or JSON array with that many
-    /// elements.
-    #[inline]
-    fn row_value_ids(&self, row: usize) -> io::Result<(u32, &[u32])> {
-        match &self.multi_value_counts {
-            None => {
-                if row >= self.value_ids.len() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "DictEncoded row index out of range",
-                    ));
-                }
-                Ok((0, &self.value_ids[row..row + 1]))
-            }
-            Some(counts) => {
-                if row >= counts.len() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "DictEncoded multi-value row index out of range",
-                    ));
-                }
-                let multi_value_count = counts[row];
-                let num_values = if multi_value_count == 0 {
-                    1usize
-                } else {
-                    multi_value_count as usize
-                };
-                let start = self.row_value_offsets[row] as usize;
-                let end = start + num_values;
-                if end > self.value_ids.len() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "DictEncoded multi-value slice out of range",
-                    ));
-                }
-                Ok((multi_value_count, &self.value_ids[start..end]))
-            }
+fn invalid_data(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.into())
+}
+
+#[inline]
+fn advance_bytes(input: &mut &[u8], len: usize) -> io::Result<()> {
+    if input.len() < len {
+        return Err(invalid_data("truncated V2 value in DictEncoded dictionary"));
+    }
+    *input = &input[len..];
+    Ok(())
+}
+
+/// Advances `input` past one self-delimiting Tantivy V2 binary value.
+fn skip_v2_value(input: &mut &[u8]) -> io::Result<()> {
+    let code = u8::deserialize(input)?;
+    match code {
+        type_codes::NULL_CODE => Ok(()),
+        type_codes::BOOL_CODE => advance_bytes(input, 1),
+        type_codes::U64_CODE
+        | type_codes::I64_CODE
+        | type_codes::F64_CODE
+        | type_codes::DATE_CODE => advance_bytes(input, 8),
+        type_codes::IP_CODE => advance_bytes(input, 16),
+        type_codes::TEXT_CODE | type_codes::BYTES_CODE | type_codes::HIERARCHICAL_FACET_CODE => {
+            let len = VInt::deserialize(input)?.0 as usize;
+            advance_bytes(input, len)
         }
+        type_codes::ARRAY_CODE | type_codes::OBJECT_CODE => {
+            let count = VInt::deserialize(input)?.0 as usize;
+            for _ in 0..count {
+                skip_v2_value(input)?;
+            }
+            Ok(())
+        }
+        type_codes::EXT_CODE => {
+            let ext = u8::deserialize(input)?;
+            if ext != type_codes::TOK_STR_EXT_CODE {
+                return Err(invalid_data(format!(
+                    "unknown V2 extended type code {ext} in DictEncoded dictionary"
+                )));
+            }
+            let len = VInt::deserialize(input)?.0 as usize;
+            advance_bytes(input, len)
+        }
+        other => Err(invalid_data(format!(
+            "unknown V2 type code {other} in DictEncoded dictionary"
+        ))),
     }
 }
 
 /// Decodes a compressed `DocStoreVersion::DictEncoded` block.
 pub(crate) fn decode_dict_block(mut input: &[u8]) -> io::Result<DecodedDictBlock> {
-    let num_docs = VInt::deserialize(&mut input)?.0 as usize;
+    let mut decompressor = BlobDecompressor::new()?;
 
-    // 1. paths
-    let num_paths = VInt::deserialize(&mut input)?.0 as usize;
+    // 1. Metadata blob
+    let mut meta_buf = Vec::new();
+    decompressor.read_blob(&mut input, &mut meta_buf)?;
+    let mut meta = meta_buf.as_slice();
+
+    let num_paths = VInt::deserialize(&mut meta)?.0 as usize;
     let mut path_segments = Vec::with_capacity(num_paths);
+    let mut prev_path_bytes = Vec::new();
     for _ in 0..num_paths {
-        let len = VInt::deserialize(&mut input)?.0 as usize;
-        if input.len() < len {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "truncated path table in DictEncoded block",
-            ));
+        let lcp_len = VInt::deserialize(&mut meta)?.0 as usize;
+        let suffix_len = VInt::deserialize(&mut meta)?.0 as usize;
+        if lcp_len > prev_path_bytes.len() || meta.len() < suffix_len {
+            return Err(invalid_data("truncated path in DictEncoded block"));
         }
-        path_segments.push(decode_path_segments(&input[..len])?);
-        input = &input[len..];
+        prev_path_bytes.truncate(lcp_len);
+        prev_path_bytes.extend_from_slice(&meta[..suffix_len]);
+        meta = &meta[suffix_len..];
+        path_segments.push(decode_path_segments(&prev_path_bytes)?);
     }
 
-    // 2. shapes
-    let num_shapes = VInt::deserialize(&mut input)?.0 as usize;
-    let mut shape_path_ids = Vec::with_capacity(num_shapes);
+    let num_shapes = VInt::deserialize(&mut meta)?.0 as usize;
+    let mut shapes = Vec::with_capacity(num_shapes);
     for _ in 0..num_shapes {
-        let num_cols = VInt::deserialize(&mut input)?.0 as usize;
+        let num_cols = VInt::deserialize(&mut meta)?.0 as usize;
         let mut path_ids = Vec::with_capacity(num_cols);
+        let mut prev_path_id = 0u32;
         for _ in 0..num_cols {
-            let path_id = VInt::deserialize(&mut input)?.0 as u32;
-            if path_id as usize >= num_paths {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("DictEncoded path_id {path_id} out of range"),
-                ));
+            let encoded = u32::try_from(VInt::deserialize(&mut meta)?.0)
+                .map_err(|_| invalid_data("path_id delta overflow in DictEncoded shape"))?;
+            let path_id = prev_path_id.wrapping_add(zigzag_decode(encoded) as u32);
+            if (path_id as usize) >= num_paths {
+                return Err(invalid_data("path_id out of range in DictEncoded shape"));
             }
             path_ids.push(path_id);
+            prev_path_id = path_id;
         }
-        shape_path_ids.push(path_ids);
+        shapes.push(path_ids);
     }
 
-    let mut lane_buf = Vec::new();
+    let num_docs = VInt::deserialize(&mut meta)?.0 as usize;
+    let mut doc_shape_ids = Vec::with_capacity(num_docs);
+    for _ in 0..num_docs {
+        let shape_id = VInt::deserialize(&mut meta)?.0 as u32;
+        if (shape_id as usize) >= num_shapes {
+            return Err(invalid_data("shape_id out of range in DictEncoded block"));
+        }
+        doc_shape_ids.push(shape_id);
+    }
 
-    // 3. doc_shape_ids
-    let doc_shape_ids = decode_u32_lanes(&mut input, &mut lane_buf)?;
-    if doc_shape_ids.len() != num_docs {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "DictEncoded doc_shape_ids length {} != num_docs {num_docs}",
-                doc_shape_ids.len()
-            ),
+    let mut path_has_multi_values = Vec::with_capacity(num_paths);
+    let mut col_value_counts = Vec::with_capacity(num_paths);
+    let mut col_mv_counts = Vec::with_capacity(num_paths);
+    let mut total_values = 0usize;
+    let mut total_mv = 0usize;
+    for _ in 0..num_paths {
+        let flag = u8::deserialize(&mut meta)?;
+        if flag > 1 {
+            return Err(invalid_data(format!(
+                "invalid multi-value flag {flag} in DictEncoded block"
+            )));
+        }
+        let has_mv = flag == 1;
+        let value_count = VInt::deserialize(&mut meta)?.0 as usize;
+        let mv_count = if has_mv {
+            VInt::deserialize(&mut meta)?.0 as usize
+        } else {
+            0
+        };
+        path_has_multi_values.push(has_mv);
+        col_value_counts.push(value_count);
+        col_mv_counts.push(mv_count);
+        total_values = total_values
+            .checked_add(value_count)
+            .ok_or_else(|| invalid_data("value count overflow in DictEncoded block"))?;
+        total_mv = total_mv
+            .checked_add(mv_count)
+            .ok_or_else(|| invalid_data("multi-value count overflow in DictEncoded block"))?;
+    }
+
+    let num_unique_values = VInt::deserialize(&mut meta)?.0 as usize;
+    if !meta.is_empty() {
+        return Err(invalid_data("trailing bytes in DictEncoded metadata"));
+    }
+
+    // 2. Dictionary blob: scan self-delimiting V2 values to recover offsets.
+    let mut dict_bytes = Vec::new();
+    decompressor.read_blob(&mut input, &mut dict_bytes)?;
+    let mut dict_offsets = Vec::with_capacity(num_unique_values + 1);
+    let mut dict_cursor = dict_bytes.as_slice();
+    for _ in 0..num_unique_values {
+        let offset = dict_bytes.len() - dict_cursor.len();
+        dict_offsets.push(offset as u32);
+        skip_v2_value(&mut dict_cursor)?;
+    }
+    if !dict_cursor.is_empty() {
+        return Err(invalid_data("trailing bytes in DictEncoded dictionary"));
+    }
+    dict_offsets.push(dict_bytes.len() as u32);
+
+    // 3. Column-major value IDs (undo continuous zigzag-delta).
+    let mut lane_buf = Vec::new();
+    let mut column_value_ids = decompressor.read_u32_lanes(&mut input, &mut lane_buf)?;
+    if column_value_ids.len() != total_values {
+        return Err(invalid_data(
+            "value_ids length mismatch in DictEncoded block",
+        ));
+    }
+    let mut prev_id = 0u32;
+    for id in &mut column_value_ids {
+        prev_id = prev_id.wrapping_add(zigzag_decode(*id) as u32);
+        if (prev_id as usize) >= num_unique_values {
+            return Err(invalid_data("value_id out of range in DictEncoded block"));
+        }
+        *id = prev_id;
+    }
+
+    // 4. Column-major multi-value counts.
+    let column_mv_counts = decompressor.read_u32_lanes(&mut input, &mut lane_buf)?;
+    if column_mv_counts.len() != total_mv {
+        return Err(invalid_data(
+            "multi_value_counts length mismatch in DictEncoded block",
         ));
     }
 
-    let mut shape_row_counters = vec![0u32; num_shapes];
-    let mut doc_row_in_shape = Vec::with_capacity(num_docs);
-    for &shape_id in &doc_shape_ids {
-        let idx = shape_id as usize;
-        if idx >= num_shapes {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("DictEncoded shape_id {shape_id} out of range"),
-            ));
-        }
-        doc_row_in_shape.push(shape_row_counters[idx]);
-        shape_row_counters[idx] += 1;
+    // 5. Transpose from column-major to document-major order for fast contiguous reads.
+    let mut col_val_pos = Vec::with_capacity(num_paths);
+    let mut col_val_end = Vec::with_capacity(num_paths);
+    let mut col_mv_pos = Vec::with_capacity(num_paths);
+    let mut col_mv_end = Vec::with_capacity(num_paths);
+    let mut val_run = 0usize;
+    let mut mv_run = 0usize;
+    for p in 0..num_paths {
+        col_val_pos.push(val_run);
+        val_run += col_value_counts[p];
+        col_val_end.push(val_run);
+
+        col_mv_pos.push(mv_run);
+        mv_run += col_mv_counts[p];
+        col_mv_end.push(mv_run);
     }
 
-    // 4. dict blob
-    let mut dict_blob = Vec::new();
-    read_compressed_blob(&mut input, &mut dict_blob)?;
-    let mut dict_input: &[u8] = &dict_blob;
+    let mut doc_value_ids = Vec::with_capacity(total_values);
+    let mut doc_value_starts = Vec::with_capacity(num_docs);
+    let mut doc_multi_value_counts = Vec::with_capacity(total_mv);
+    let mut doc_multi_value_starts = if total_mv > 0 {
+        Vec::with_capacity(num_docs)
+    } else {
+        Vec::new()
+    };
 
-    let mut shapes = Vec::with_capacity(num_shapes);
-    for path_ids in shape_path_ids {
-        let mut columns = Vec::with_capacity(path_ids.len());
-        for _ in 0..path_ids.len() {
-            let num_unique = VInt::deserialize(&mut dict_input)?.0 as usize;
-            let mut dict_bytes = Vec::new();
-            let mut dict_offsets = Vec::with_capacity(num_unique + 1);
-            for _ in 0..num_unique {
-                let value_len = VInt::deserialize(&mut dict_input)?.0 as usize;
-                if dict_input.len() < value_len {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "truncated value in DictEncoded dict",
+    for &shape_id in &doc_shape_ids {
+        doc_value_starts.push(doc_value_ids.len() as u32);
+        if total_mv > 0 {
+            doc_multi_value_starts.push(doc_multi_value_counts.len() as u32);
+        }
+        for &path_id in &shapes[shape_id as usize] {
+            let p = path_id as usize;
+            let count = if path_has_multi_values[p] {
+                let mv_idx = col_mv_pos[p];
+                if mv_idx >= col_mv_end[p] {
+                    return Err(invalid_data(
+                        "multi-value counts exhausted in DictEncoded block",
                     ));
                 }
-                dict_offsets.push(dict_bytes.len() as u32);
-                dict_bytes.extend_from_slice(&dict_input[..value_len]);
-                dict_input = &dict_input[value_len..];
+                col_mv_pos[p] = mv_idx + 1;
+                let mv = column_mv_counts[mv_idx];
+                doc_multi_value_counts.push(mv);
+                if mv == 0 {
+                    1usize
+                } else {
+                    mv as usize
+                }
+            } else {
+                1usize
+            };
+            let val_idx = col_val_pos[p];
+            let val_next = val_idx + count;
+            if val_next > col_val_end[p] {
+                return Err(invalid_data("column values exhausted in DictEncoded block"));
             }
-            dict_offsets.push(dict_bytes.len() as u32);
-            columns.push(DecodedColumn {
-                dict_bytes,
-                dict_offsets,
-                value_ids: Vec::new(),
-                multi_value_counts: None,
-                row_value_offsets: Vec::new(),
-            });
+            col_val_pos[p] = val_next;
+            doc_value_ids.extend_from_slice(&column_value_ids[val_idx..val_next]);
         }
-        shapes.push(DecodedShape { path_ids, columns });
     }
 
-    // 5. value_ids (+ optional multi_value_counts) per shape and column
-    for shape in &mut shapes {
-        for col in &mut shape.columns {
-            let has_multi_values = u8::deserialize(&mut input)?;
-            if has_multi_values == 1 {
-                let counts = decode_u32_lanes(&mut input, &mut lane_buf)?;
-                let mut offsets = Vec::with_capacity(counts.len());
-                let mut value_offset = 0u32;
-                for &multi_value_count in &counts {
-                    offsets.push(value_offset);
-                    value_offset += if multi_value_count == 0 {
-                        1
-                    } else {
-                        multi_value_count
-                    };
-                }
-                col.multi_value_counts = Some(counts);
-                col.row_value_offsets = offsets;
-            } else if has_multi_values != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "invalid has_multi_values flag {has_multi_values} in DictEncoded block"
-                    ),
-                ));
-            }
-            col.value_ids = decode_u32_lanes(&mut input, &mut lane_buf)?;
-        }
+    if col_val_pos != col_val_end || col_mv_pos != col_mv_end {
+        return Err(invalid_data("unconsumed column data in DictEncoded block"));
     }
 
     Ok(DecodedDictBlock {
         path_segments,
+        path_has_multi_values,
         shapes,
         doc_shape_ids,
-        doc_row_in_shape,
+        dict_bytes,
+        dict_offsets,
+        doc_value_ids,
+        doc_value_starts,
+        doc_multi_value_counts,
+        doc_multi_value_starts,
     })
 }
 
@@ -240,8 +303,7 @@ impl<'a> JsonNode<'a> {
     fn insert_path(&mut self, segments: &'a [String], leaf: JsonNode<'a>) -> io::Result<()> {
         let (first, rest) = (&segments[0], &segments[1..]);
         let JsonNode::Object(fields) = self else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
+            return Err(invalid_data(
                 "conflicting scalar and object path in DictEncoded block",
             ));
         };
@@ -299,45 +361,54 @@ impl DecodedDictBlock {
         out: &mut Vec<u8>,
     ) -> io::Result<()> {
         if doc_pos >= self.doc_shape_ids.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("DictEncoded doc_pos {doc_pos} out of range"),
-            ));
+            return Err(invalid_data(format!(
+                "DictEncoded doc_pos {doc_pos} out of range"
+            )));
         }
-        let shape_id = self.doc_shape_ids[doc_pos] as usize;
-        let row = self.doc_row_in_shape[doc_pos] as usize;
-        let shape = &self.shapes[shape_id];
+        let shape = &self.shapes[self.doc_shape_ids[doc_pos] as usize];
+        let mut val_cursor = self.doc_value_starts[doc_pos] as usize;
+        let mut mv_cursor = self
+            .doc_multi_value_starts
+            .get(doc_pos)
+            .copied()
+            .unwrap_or(0) as usize;
 
-        let mut top_fields: Vec<TopLevelField<'_>> = Vec::with_capacity(shape.path_ids.len());
+        let mut top_fields: Vec<TopLevelField<'_>> = Vec::with_capacity(shape.len());
 
-        for (&path_id, col) in shape.path_ids.iter().zip(&shape.columns) {
-            let segments = &self.path_segments[path_id as usize];
+        for &path_id in shape {
+            let p = path_id as usize;
+            let segments = &self.path_segments[p];
             let Some(root_name) = segments.first() else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "empty path in DictEncoded block",
-                ));
+                return Err(invalid_data("empty path in DictEncoded block"));
             };
             let field = schema.get_field(root_name).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("field {root_name:?} from DictEncoded doc store not found in schema"),
-                )
+                invalid_data(format!(
+                    "field {root_name:?} from DictEncoded doc store not found in schema"
+                ))
             })?;
-            let (multi_value_count, value_ids) = col.row_value_ids(row)?;
+
+            let (multi_value_count, count) = if self.path_has_multi_values[p] {
+                let mv = self.doc_multi_value_counts[mv_cursor];
+                mv_cursor += 1;
+                (mv, if mv == 0 { 1usize } else { mv as usize })
+            } else {
+                (0, 1)
+            };
+            let value_ids = &self.doc_value_ids[val_cursor..val_cursor + count];
+            val_cursor += count;
 
             if segments.len() == 1 {
                 for &value_id in value_ids {
-                    let bytes = col.dict_value_bytes(value_id)?;
+                    let bytes = self.dict_value_bytes(value_id);
                     top_fields.push(TopLevelField::EncodedValue(field, bytes));
                 }
             } else {
                 let leaf = if multi_value_count == 0 {
-                    JsonNode::EncodedValue(col.dict_value_bytes(value_ids[0])?)
+                    JsonNode::EncodedValue(self.dict_value_bytes(value_ids[0]))
                 } else {
                     let mut elems = Vec::with_capacity(value_ids.len());
                     for &value_id in value_ids {
-                        elems.push(col.dict_value_bytes(value_id)?);
+                        elems.push(self.dict_value_bytes(value_id));
                     }
                     JsonNode::Array(elems)
                 };
