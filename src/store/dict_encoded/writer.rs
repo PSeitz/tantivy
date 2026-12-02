@@ -2,7 +2,8 @@ use std::hash::{Hash, Hasher};
 use std::io;
 use std::ops::Range;
 
-use common::{BinarySerializable, VInt};
+use columnar::MonotonicallyMappableToU128;
+use common::{f64_to_u64, BinarySerializable, VInt};
 use rustc_hash::FxHasher;
 use smallvec::SmallVec;
 
@@ -16,10 +17,11 @@ use crate::schema::Schema;
 const EMPTY_BUCKET: u32 = u32::MAX;
 const UNMAPPED_PATH: u32 = u32::MAX;
 
-/// 16,384 sets x 2 ways = 32,768 cached values (256 KB fixed table).
-const DICT_SET_BITS: u32 = 14;
+/// 2,048 sets x 2 ways = 4,096 cached values (32 KB, L1d-resident).
+const DICT_SET_BITS: u32 = 11;
 const DICT_SET_COUNT: usize = 1usize << DICT_SET_BITS;
 const DICT_SET_MASK: usize = DICT_SET_COUNT - 1;
+const MAX_DICT_CACHE_VALUE_LEN: usize = 256;
 
 /// Open-addressed hash table of `u32` IDs whose keys live in external slices.
 #[derive(Default)]
@@ -128,19 +130,40 @@ impl Default for ValueDict {
 }
 
 impl ValueDict {
-    fn take_values(&mut self) -> (Vec<u8>, Vec<DictValueSpan>) {
-        let bytes = std::mem::take(&mut self.bytes);
-        let spans = std::mem::take(&mut self.spans);
+    #[inline]
+    fn bump_generation(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         if self.generation == 0 {
             self.sets.fill([0u64; 2]);
             self.generation = 1;
         }
+    }
+
+    #[inline]
+    fn checkpoint(&self) -> (usize, usize) {
+        (self.bytes.len(), self.spans.len())
+    }
+
+    fn rollback(&mut self, (bytes_len, spans_len): (usize, usize)) {
+        if self.spans.len() != spans_len {
+            self.bytes.truncate(bytes_len);
+            self.spans.truncate(spans_len);
+            self.bump_generation();
+        }
+    }
+
+    fn take_values(&mut self) -> (Vec<u8>, Vec<DictValueSpan>) {
+        let bytes = std::mem::take(&mut self.bytes);
+        let spans = std::mem::take(&mut self.spans);
+        self.bump_generation();
         (bytes, spans)
     }
 
     #[inline]
     fn intern(&mut self, path_id: u32, value: &[u8]) -> u32 {
+        if value.len() > MAX_DICT_CACHE_VALUE_LEN {
+            return self.push_unique(path_id, value);
+        }
         let hash = IdHashTable::hash(value);
         let set_idx = (hash as usize) & DICT_SET_MASK;
         let want_upper = ((self.generation as u64) << 48) | (((hash >> 16) & 0xffff) << 32);
@@ -156,6 +179,20 @@ impl ValueDict {
             }
         }
 
+        let id = self.push_unique(path_id, value);
+        let way = if (set[0] >> 48) as u16 != self.generation {
+            0
+        } else if (set[1] >> 48) as u16 != self.generation {
+            1
+        } else {
+            ((hash >> 32) & 1) as usize
+        };
+        self.sets[set_idx][way] = want_upper | (id as u64);
+        id
+    }
+
+    #[inline]
+    fn push_unique(&mut self, path_id: u32, value: &[u8]) -> u32 {
         let start = self.bytes.len() as u32;
         self.bytes.extend_from_slice(value);
         let end = self.bytes.len() as u32;
@@ -165,15 +202,6 @@ impl ValueDict {
             end,
             first_path_id: path_id,
         });
-
-        let way = if (set[0] >> 48) as u16 != self.generation {
-            0
-        } else if (set[1] >> 48) as u16 != self.generation {
-            1
-        } else {
-            ((hash >> 32) & 1) as usize
-        };
-        self.sets[set_idx][way] = want_upper | (id as u64);
         id
     }
 
@@ -239,6 +267,9 @@ pub(crate) struct DictEncodedBlockBuilder {
     /// Reused per-document staging buffers.
     staged_columns: Vec<StagedColumn>,
     staged_path_ids: Vec<u32>,
+    /// Per-staged-path `(value_count, multi_value_count)` for the `for_each_stored_path` fast
+    /// path.
+    staged_col_counts: Vec<(u32, u32)>,
     staged_value_bytes: Vec<u8>,
     staged_value_ranges: Vec<(u32, u32)>,
     value_buf: Vec<u8>,
@@ -317,6 +348,7 @@ impl DictEncodedBlockBuilder {
     fn begin_staging_doc(&mut self) {
         self.staged_columns.clear();
         self.staged_path_ids.clear();
+        self.staged_col_counts.clear();
         self.staged_doc_gen = self.staged_doc_gen.wrapping_add(1);
         if self.staged_doc_gen == 0 {
             self.path_staged_col.fill(0);
@@ -388,74 +420,75 @@ impl DictEncodedBlockBuilder {
         self.col_row_counts[path_idx] += 1;
     }
 
-    /// Adds a document via `for_each_stored_path` by collecting `(path_id, PathItem)` references,
-    /// recording the shape once, and interning each serialized value into the block dictionary.
+    /// Adds a document via `for_each_stored_path` in a single pass, interning each serialized
+    /// value directly into the block dictionary and rolling back on the rare fallback.
     /// Returns `false` when the document requests falling back to `iter_fields_and_values`.
     fn add_from_stored_paths<D: Document>(&mut self, doc: &D, schema: &Schema) -> bool {
         self.begin_staging_doc();
 
-        let mut items: SmallVec<[PathItem<'_>; 32]> = SmallVec::new();
+        let saved_value_pairs = self.value_pairs.len();
+        let saved_dict = self.value_dict.checkpoint();
         let mut array_remaining: usize = 0;
-        let mut array_col_idx: usize = 0;
+        let mut doc_bytes: usize = 0;
 
         let completed = doc.for_each_stored_path(schema, &mut |doc_path_id, item| {
             let path_id = self.map_doc_path_id(doc, doc_path_id);
             if array_remaining > 0 {
                 debug_assert!(matches!(item, PathItem::Leaf(_)));
-                let value_idx = items.len() as u32;
-                items.push(item);
-                self.staged_columns[array_col_idx]
-                    .value_indices
-                    .push(value_idx);
-                array_remaining -= 1;
-                return;
-            }
-            match item {
-                PathItem::Array(len) if len > 0 => {
-                    array_col_idx = self.staged_columns.len();
-                    self.path_staged_col[path_id as usize] =
-                        ((self.staged_doc_gen as u64) << 32) | (array_col_idx as u64);
-                    self.staged_columns.push(StagedColumn {
-                        path_id,
-                        multi_value_count: len as u32,
-                        value_indices: SmallVec::with_capacity(len),
-                    });
-                    self.staged_path_ids.push(path_id);
-                    array_remaining = len;
-                }
-                other => {
-                    let value_idx = items.len() as u32;
-                    items.push(other);
-                    self.stage_scalar_value(path_id, value_idx);
-                }
-            }
-        });
-
-        if !completed {
-            return false;
-        }
-        debug_assert_eq!(array_remaining, 0);
-
-        self.push_doc_shape();
-        let mut doc_bytes = 0;
-        for staged_idx in 0..self.staged_columns.len() {
-            let path_id = self.staged_columns[staged_idx].path_id;
-            let multi_value_count = self.staged_columns[staged_idx].multi_value_count;
-            let num_values = self.staged_columns[staged_idx].value_indices.len();
-            let path_idx = path_id as usize;
-            self.col_value_counts[path_idx] += num_values as u32;
-            for i in 0..num_values {
-                let value_idx = self.staged_columns[staged_idx].value_indices[i];
-                let item = std::mem::replace(&mut items[value_idx as usize], PathItem::EmptyObject);
                 self.value_buf.clear();
                 write_v2_path_item(&mut self.value_buf, item);
                 doc_bytes += self.value_buf.len();
                 let value_id = self.value_dict.intern(path_id, &self.value_buf);
                 self.value_pairs.push((path_id, value_id));
+                array_remaining -= 1;
+                return;
             }
-            self.push_col_multi_value_count(path_idx, multi_value_count);
+            if let PathItem::Array(len) = item {
+                if len > 0 {
+                    let col_idx = self.staged_path_ids.len();
+                    self.path_staged_col[path_id as usize] =
+                        ((self.staged_doc_gen as u64) << 32) | (col_idx as u64);
+                    self.staged_path_ids.push(path_id);
+                    self.staged_col_counts.push((len as u32, len as u32));
+                    array_remaining = len;
+                    return;
+                }
+            }
+            self.value_buf.clear();
+            write_v2_path_item(&mut self.value_buf, item);
+            doc_bytes += self.value_buf.len();
+            let value_id = self.value_dict.intern(path_id, &self.value_buf);
+            self.value_pairs.push((path_id, value_id));
+
+            let packed = self.path_staged_col[path_id as usize];
+            if (packed >> 32) as u32 == self.staged_doc_gen {
+                let entry = &mut self.staged_col_counts[(packed as u32) as usize];
+                entry.0 += 1;
+                entry.1 = entry.0;
+            } else {
+                let col_idx = self.staged_path_ids.len();
+                self.path_staged_col[path_id as usize] =
+                    ((self.staged_doc_gen as u64) << 32) | (col_idx as u64);
+                self.staged_path_ids.push(path_id);
+                self.staged_col_counts.push((1, 0));
+            }
+        });
+
+        if !completed {
+            self.value_pairs.truncate(saved_value_pairs);
+            self.value_dict.rollback(saved_dict);
+            return false;
         }
-        self.estimated_uncompressed_bytes += doc_bytes + self.staged_columns.len() * 8;
+        debug_assert_eq!(array_remaining, 0);
+
+        self.push_doc_shape();
+        for idx in 0..self.staged_path_ids.len() {
+            let path_idx = self.staged_path_ids[idx] as usize;
+            let (val_count, mv_count) = self.staged_col_counts[idx];
+            self.col_value_counts[path_idx] += val_count;
+            self.push_col_multi_value_count(path_idx, mv_count);
+        }
+        self.estimated_uncompressed_bytes += doc_bytes + self.staged_path_ids.len() * 8;
         true
     }
 
@@ -803,29 +836,82 @@ pub(crate) fn compress_dict_block(
 }
 
 #[inline]
+fn write_v2_len_bytes(out: &mut Vec<u8>, code: u8, bytes: &[u8]) {
+    out.push(code);
+    if bytes.len() < 128 {
+        out.push((bytes.len() as u8) | 0x80);
+    } else {
+        VInt(bytes.len() as u64).serialize(out).unwrap();
+    }
+    out.extend_from_slice(bytes);
+}
+
+#[inline]
+fn write_v2_leaf(out: &mut Vec<u8>, leaf: ReferenceValueLeaf<'_>) {
+    match leaf {
+        ReferenceValueLeaf::Null => out.push(type_codes::NULL_CODE),
+        ReferenceValueLeaf::Str(val) => {
+            write_v2_len_bytes(out, type_codes::TEXT_CODE, val.as_bytes());
+        }
+        ReferenceValueLeaf::PreTokStr(pt) => {
+            write_v2_len_bytes(out, type_codes::TEXT_CODE, pt.text.as_bytes());
+        }
+        ReferenceValueLeaf::U64(val) => {
+            out.push(type_codes::U64_CODE);
+            out.extend_from_slice(&val.to_le_bytes());
+        }
+        ReferenceValueLeaf::I64(val) => {
+            out.push(type_codes::I64_CODE);
+            out.extend_from_slice(&val.to_le_bytes());
+        }
+        ReferenceValueLeaf::F64(val) => {
+            out.push(type_codes::F64_CODE);
+            out.extend_from_slice(&f64_to_u64(val).to_le_bytes());
+        }
+        ReferenceValueLeaf::Date(val) => {
+            out.push(type_codes::DATE_CODE);
+            out.extend_from_slice(&val.into_timestamp_nanos().to_le_bytes());
+        }
+        ReferenceValueLeaf::Bool(val) => {
+            out.push(type_codes::BOOL_CODE);
+            out.push(u8::from(val));
+        }
+        ReferenceValueLeaf::Bytes(val) => {
+            write_v2_len_bytes(out, type_codes::BYTES_CODE, val);
+        }
+        ReferenceValueLeaf::IpAddr(val) => {
+            out.push(type_codes::IP_CODE);
+            out.extend_from_slice(&val.to_u128().to_le_bytes());
+        }
+        other => {
+            BinaryValueSerializer::new(out)
+                .serialize_value(ReferenceValue::Leaf::<&OwnedValue>(other))
+                .unwrap();
+        }
+    }
+}
+
+#[inline]
 fn write_v2_value<'a, V: Value<'a>>(out: &mut Vec<u8>, value: ReferenceValue<'a, V>) {
-    let mut ser = BinaryValueSerializer::new(out);
     match value {
-        ReferenceValue::Leaf(ReferenceValueLeaf::PreTokStr(pt)) => ser
-            .serialize_value(ReferenceValue::Leaf::<&OwnedValue>(
-                ReferenceValueLeaf::Str(&pt.text),
-            ))
+        ReferenceValue::Leaf(leaf) => write_v2_leaf(out, leaf),
+        other => BinaryValueSerializer::new(out)
+            .serialize_value(other)
             .unwrap(),
-        other => ser.serialize_value(other).unwrap(),
     }
 }
 
 #[inline]
 fn write_v2_path_item(out: &mut Vec<u8>, item: PathItem<'_>) {
     match item {
-        PathItem::Leaf(leaf) => write_v2_value(out, ReferenceValue::Leaf::<&OwnedValue>(leaf)),
+        PathItem::Leaf(leaf) => write_v2_leaf(out, leaf),
         PathItem::EmptyObject => {
             out.push(type_codes::OBJECT_CODE);
-            VInt(0).serialize(out).unwrap();
+            out.push(0x80);
         }
         PathItem::Array(0) => {
             out.push(type_codes::ARRAY_CODE);
-            VInt(0).serialize(out).unwrap();
+            out.push(0x80);
         }
         PathItem::Array(_) => unreachable!("non-empty arrays store leaf items"),
     }

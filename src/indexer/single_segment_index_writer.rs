@@ -93,6 +93,21 @@ impl<D: Document> SingleSegmentIndexWriter<D> {
         }
     }
 
+    pub fn add_document_ref(&mut self, document: &D) -> crate::Result<()> {
+        let opstamp = self.opstamp;
+        self.opstamp += 1;
+        if let Some(groups) = &mut self.doc_groups {
+            let mut doc = TantivyDocument::new();
+            for (field, value) in document.iter_fields_and_values() {
+                doc.add_field_value(field, value);
+            }
+            groups.push(doc);
+            Ok(())
+        } else {
+            self.segment_writer.add_document_ref(opstamp, document)
+        }
+    }
+
     pub fn finalize(self) -> crate::Result<Index> {
         let Self {
             segment,
