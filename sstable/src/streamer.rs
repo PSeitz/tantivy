@@ -25,6 +25,7 @@ where
     lower: Bound<Vec<u8>>,
     upper: Bound<Vec<u8>>,
     limit: Option<u64>,
+    required_substring: Option<Vec<u8>>,
     _key_tracking: PhantomData<K>,
 }
 
@@ -81,6 +82,7 @@ where
             lower: Bound::Unbounded,
             upper: Bound::Unbounded,
             limit: None,
+            required_substring: None,
             _key_tracking: PhantomData,
         }
     }
@@ -93,6 +95,7 @@ where
             lower: self.lower,
             upper: self.upper,
             limit: self.limit,
+            required_substring: self.required_substring,
             _key_tracking: PhantomData,
         }
     }
@@ -139,13 +142,27 @@ where
         self
     }
 
+    /// Restricts scanned SSTable blocks using the trigram block index for queries where
+    /// every matching key contains `substring`.
+    ///
+    /// Scans the full automaton or range match set when the dictionary has no trigram index
+    /// or stores none of `substring`'s trigrams.
+    pub fn filter_blocks_by_substring<T: AsRef<[u8]>>(mut self, substring: T) -> Self {
+        self.required_substring = Some(substring.as_ref().to_vec());
+        self
+    }
+
     fn delta_reader(&self) -> io::Result<DeltaReader<TSSTable::ValueReader>> {
         let key_range = (
             bound_as_byte_slice(&self.lower),
             bound_as_byte_slice(&self.upper),
         );
-        self.term_dict
-            .sstable_delta_reader_for_key_range(key_range, self.limit, &self.automaton)
+        self.term_dict.sstable_delta_reader_for_key_range(
+            key_range,
+            self.limit,
+            &self.automaton,
+            self.required_substring.as_deref(),
+        )
     }
 
     async fn delta_reader_async(
@@ -161,6 +178,7 @@ where
                 key_range,
                 self.limit,
                 &self.automaton,
+                self.required_substring.as_deref(),
                 merge_holes_under_bytes,
             )
             .await
@@ -243,6 +261,7 @@ where
             lower: self.lower,
             upper: self.upper,
             limit: self.limit,
+            required_substrings: self.required_substrings,
             _key_tracking: PhantomData,
         };
         let mut streamer = builder_without_keys.into_stream()?;
