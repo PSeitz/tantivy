@@ -9,6 +9,7 @@ use crate::indexer::doc_id_mapping::DocIdMapping;
 use crate::indexer::indexing_term::IndexingTerm;
 use crate::indexer::path_to_unordered_id::OrderedPathId;
 use crate::postings::recorder::{BufferLender, Recorder};
+use crate::postings::trigram_counter::TrigramDocCounter;
 use crate::postings::{
     FieldSerializer, IndexingContext, InvertedIndexSerializer, PerFieldPostingsWriter,
 };
@@ -84,6 +85,15 @@ pub(crate) fn serialize_postings(
         let fieldnorm_reader = fieldnorm_readers.get_field(field)?;
         let mut field_serializer =
             serializer.new_field(field, postings_writer.total_num_tokens(), fieldnorm_reader)?;
+        if let (Some(options), Some(trigram_counts)) = (
+            schema
+                .get_field_entry(field)
+                .field_type()
+                .sstable_trigram_index_options(),
+            postings_writer.trigram_counts(),
+        ) {
+            field_serializer.enable_trigram_index(options, trigram_counts);
+        }
         postings_writer.serialize(
             &term_offsets[byte_offsets],
             &ordered_id_to_path,
@@ -155,6 +165,7 @@ pub(crate) trait PostingsWriter: Send + Sync {
             term_buffer.append_bytes(token.text.as_bytes());
             let start_position = indexing_position.end_position + token.position as u32;
             end_position = end_position.max(start_position + token.position_length as u32);
+            self.record_token_trigrams(doc_id, token.text.as_bytes());
             self.subscribe(doc_id, start_position, term_buffer, ctx);
             num_tokens += 1;
         });
@@ -162,6 +173,16 @@ pub(crate) trait PostingsWriter: Send + Sync {
         indexing_position.end_position = end_position + POSITION_GAP;
         indexing_position.num_tokens += num_tokens;
         term_buffer.truncate_value_bytes(end_of_path_idx);
+    }
+
+    fn record_token_trigrams(&mut self, _doc_id: DocId, _token: &[u8]) {}
+
+    fn trigram_counts(&self) -> Option<Vec<u32>> {
+        None
+    }
+
+    fn mem_usage(&self) -> usize {
+        0
     }
 
     fn total_num_tokens(&self) -> u64;
@@ -172,7 +193,18 @@ pub(crate) trait PostingsWriter: Send + Sync {
 #[derive(Default)]
 pub(crate) struct SpecializedPostingsWriter<Rec: Recorder> {
     total_num_tokens: u64,
+    trigram_doc_counter: Option<TrigramDocCounter>,
     _recorder_type: PhantomData<Rec>,
+}
+
+impl<Rec: Recorder> SpecializedPostingsWriter<Rec> {
+    pub(crate) fn new(enable_trigram_counter: bool) -> Self {
+        Self {
+            total_num_tokens: 0,
+            trigram_doc_counter: enable_trigram_counter.then(TrigramDocCounter::new),
+            _recorder_type: PhantomData,
+        }
+    }
 }
 
 impl<Rec: Recorder> From<SpecializedPostingsWriter<Rec>> for Box<dyn PostingsWriter> {
@@ -245,6 +277,25 @@ impl<Rec: Recorder> PostingsWriter for SpecializedPostingsWriter<Rec> {
             Self::serialize_one_term(term, *addr, doc_id_map, &mut buffer_lender, ctx, serializer)?;
         }
         Ok(())
+    }
+
+    #[inline]
+    fn record_token_trigrams(&mut self, doc_id: DocId, token: &[u8]) {
+        if let Some(counter) = &mut self.trigram_doc_counter {
+            counter.record_token(doc_id, token);
+        }
+    }
+
+    fn trigram_counts(&self) -> Option<Vec<u32>> {
+        self.trigram_doc_counter
+            .as_ref()
+            .and_then(TrigramDocCounter::counts)
+    }
+
+    fn mem_usage(&self) -> usize {
+        self.trigram_doc_counter
+            .as_ref()
+            .map_or(0, TrigramDocCounter::mem_usage)
     }
 
     fn total_num_tokens(&self) -> u64 {

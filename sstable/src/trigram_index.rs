@@ -33,54 +33,54 @@ pub fn trigram_to_id(trigram: [u8; 3]) -> Option<u16> {
     }
 }
 
-/// Limits controlling which trigrams are stored in the trigram block index.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct TrigramIndexOptions {
+/// Limits controlling which trigrams are stored in the SSTable trigram block index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SSTableTrigramIndexOptions {
     /// Target byte limit for the stored trigram chunks.
     ///
     /// At least one trigram is stored whenever any trigram is eligible.
     pub max_bytes: usize,
-    /// Maximum percentage of SSTable blocks a stored trigram may appear in (`0.0..=100.0`).
+    /// Maximum percentage of SSTable blocks a stored trigram may appear in (`0..=100`).
     ///
     /// Trigrams appearing in too many blocks skip too few blocks to be worth storing.
-    pub max_occurrence_percent: f64,
+    pub max_occurrence_percent: u8,
 }
 
-impl Default for TrigramIndexOptions {
+impl Default for SSTableTrigramIndexOptions {
     fn default() -> Self {
         Self {
             max_bytes: 400_000,
-            max_occurrence_percent: 10.0,
+            max_occurrence_percent: 10,
         }
     }
 }
 
 /// Tracks which SSTable blocks contain each trigram while writing an SSTable,
-/// then serializes the highest-scoring selective trigrams into score-ordered chunks.
+/// then serializes the highest-count selective trigrams into count-ordered chunks.
 ///
 /// Layout: `[chunk_0]..[chunk_{C-1}][chunk_table][chunk_table_len: u32][is_zstd: u8]`
 ///
 /// Each chunk contains repeated
 /// `(trigram_id: u16, encoded_len: vint, delta_vint(block_ids))`.
 pub(crate) struct TrigramBlockIndexBuilder {
-    options: TrigramIndexOptions,
+    options: SSTableTrigramIndexOptions,
     block_ids_by_trigram: Vec<Vec<u32>>,
-    trigram_scores: Vec<u32>,
+    trigram_counts: Vec<u32>,
     current_block_id: u32,
 }
 
 impl TrigramBlockIndexBuilder {
-    pub(crate) fn new(options: TrigramIndexOptions, trigram_scores: Vec<u32>) -> Self {
+    pub(crate) fn new(options: SSTableTrigramIndexOptions, trigram_counts: Vec<u32>) -> Self {
         assert!(
-            (0.0..=100.0).contains(&options.max_occurrence_percent),
-            "max_occurrence_percent must be in 0.0..=100.0, got {}",
+            options.max_occurrence_percent <= 100,
+            "max_occurrence_percent must be in 0..=100, got {}",
             options.max_occurrence_percent
         );
-        assert_eq!(trigram_scores.len(), NUM_TRIGRAMS);
+        assert_eq!(trigram_counts.len(), NUM_TRIGRAMS);
         Self {
             options,
             block_ids_by_trigram: vec![Vec::new(); NUM_TRIGRAMS],
-            trigram_scores,
+            trigram_counts,
             current_block_id: 0,
         }
     }
@@ -101,24 +101,34 @@ impl TrigramBlockIndexBuilder {
         self.current_block_id += 1;
     }
 
-    pub(crate) fn finish(self) -> io::Result<Option<Vec<u8>>> {
-        let max_blocks_per_trigram = ((self.current_block_id as f64)
-            * (self.options.max_occurrence_percent / 100.0))
-            .floor() as usize;
+    /// Serializes `(trigram_index_bytes, trigram_counts_bytes)`, or returns `None` when all
+    /// trigram counts are zero.
+    ///
+    /// When no trigram satisfies `max_occurrence_percent`, `trigram_index_bytes` is empty while
+    /// `trigram_counts_bytes` still preserves the counts for merging.
+    pub(crate) fn finish(self) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> {
+        if self.trigram_counts.iter().all(|&count| count == 0) {
+            return Ok(None);
+        }
+        let counts_bytes = encode_trigram_counts(&self.trigram_counts)?;
+
+        let max_blocks_per_trigram = ((u64::from(self.current_block_id)
+            * u64::from(self.options.max_occurrence_percent))
+            / 100) as usize;
 
         let mut eligible: Vec<u16> = (0..NUM_TRIGRAMS)
             .filter(|&id| {
                 let blocks = &self.block_ids_by_trigram[id];
-                self.trigram_scores[id] > 0
+                self.trigram_counts[id] > 0
                     && !blocks.is_empty()
                     && blocks.len() <= max_blocks_per_trigram
             })
             .map(|id| id as u16)
             .collect();
         if eligible.is_empty() {
-            return Ok(None);
+            return Ok(Some((Vec::new(), counts_bytes)));
         }
-        eligible.sort_unstable_by_key(|&id| (Reverse(self.trigram_scores[id as usize]), id));
+        eligible.sort_unstable_by_key(|&id| (Reverse(self.trigram_counts[id as usize]), id));
 
         let chunk_target_bytes = TARGET_CHUNK_BYTES
             .max(self.options.max_bytes / 128)
@@ -162,7 +172,42 @@ impl TrigramBlockIndexBuilder {
         output.extend_from_slice(&chunk_table);
         output.extend_from_slice(&(chunk_table.len() as u32).to_le_bytes());
         output.push(u8::from(USE_ZSTD));
-        Ok(Some(output))
+        Ok(Some((output, counts_bytes)))
+    }
+}
+
+fn encode_trigram_counts(trigram_counts: &[u32]) -> io::Result<Vec<u8>> {
+    let mut raw = Vec::with_capacity(trigram_counts.len());
+    for &count in trigram_counts {
+        vint::serialize_into_vec(u64::from(count), &mut raw);
+    }
+    let mut encoded = compress_chunk(&raw)?;
+    encoded.push(u8::from(USE_ZSTD));
+    Ok(encoded)
+}
+
+pub(crate) fn decode_trigram_counts(bytes: &[u8]) -> io::Result<Vec<u32>> {
+    let (&tag, payload) = bytes.split_last().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::UnexpectedEof, "empty trigram counts section")
+    })?;
+    let is_zstd = parse_compression_tag(tag)?;
+    let raw = decompress_chunk(payload, is_zstd)?;
+    let mut cursor = raw.as_ref();
+    let mut counts = Vec::with_capacity(NUM_TRIGRAMS);
+    for _ in 0..NUM_TRIGRAMS {
+        counts.push(read_vint(&mut cursor) as u32);
+    }
+    Ok(counts)
+}
+
+fn parse_compression_tag(tag: u8) -> io::Result<bool> {
+    match tag {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unknown compression tag: {tag}"),
+        )),
     }
 }
 
@@ -231,16 +276,7 @@ impl<'a> TrigramBlockIndex<'a> {
     pub(crate) fn open(bytes: &'a [u8]) -> io::Result<Self> {
         let (body, footer) = bytes.split_at(bytes.len() - 5);
         let chunk_table_len = u32::deserialize(&mut &footer[..4])? as usize;
-        let is_zstd = match footer[4] {
-            0 => false,
-            1 => true,
-            tag => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unknown compression tag: {tag}"),
-                ));
-            }
-        };
+        let is_zstd = parse_compression_tag(footer[4])?;
         let (chunks, compressed_chunk_table) = body.split_at(body.len() - chunk_table_len);
 
         let chunk_table_bytes = decompress_chunk(compressed_chunk_table, is_zstd)?;
@@ -385,7 +421,7 @@ mod tests {
         }
     }
 
-    fn build_test_sstable(options: Option<TrigramIndexOptions>) -> Vec<u8> {
+    fn build_test_sstable(options: Option<SSTableTrigramIndexOptions>) -> Vec<u8> {
         let mut keys = Vec::new();
         for group in 0..40usize {
             for item in 0..20usize {
@@ -414,8 +450,8 @@ mod tests {
         let mut writer = MonotonicU64SSTable::writer(&mut bytes);
         writer.set_block_len(256);
         if let Some(options) = options {
-            let mut trigram_scores = vec![100u32; NUM_TRIGRAMS];
-            for (trigram, score) in [
+            let mut trigram_counts = vec![100u32; NUM_TRIGRAMS];
+            for (trigram, count) in [
                 (*b"dat", 10_000),
                 (*b"dog", 10_000),
                 (*b"987", 10_000),
@@ -423,9 +459,9 @@ mod tests {
                 (*b"bet", 5_000),
                 (*b"gam", 5_000),
             ] {
-                trigram_scores[trigram_to_id(trigram).unwrap() as usize] = score;
+                trigram_counts[trigram_to_id(trigram).unwrap() as usize] = count;
             }
-            writer.enable_trigram_index(options, trigram_scores);
+            writer.enable_trigram_index(options, trigram_counts);
         }
         for (i, key) in keys.iter().enumerate() {
             writer.insert_key(key.as_bytes()).unwrap();
@@ -477,9 +513,9 @@ mod tests {
 
     #[test]
     fn test_trigram_index_sync_async_bounds_and_without_keys() {
-        let bytes = build_test_sstable(Some(TrigramIndexOptions {
+        let bytes = build_test_sstable(Some(SSTableTrigramIndexOptions {
             max_bytes: 64_000,
-            max_occurrence_percent: 25.0,
+            max_occurrence_percent: 25,
         }));
         let handle = Arc::new(CountingHandle {
             bytes: OwnedBytes::new(bytes),
@@ -580,9 +616,9 @@ mod tests {
     fn test_trigram_index_max_bytes_multi_chunk_and_v3_fallback() {
         // Multi-chunk build stops once compressed chunks reach max_bytes.
         let mut builder = TrigramBlockIndexBuilder::new(
-            TrigramIndexOptions {
+            SSTableTrigramIndexOptions {
                 max_bytes: 20_000,
-                max_occurrence_percent: 50.0,
+                max_occurrence_percent: 50,
             },
             vec![1; NUM_TRIGRAMS],
         );
@@ -598,7 +634,7 @@ mod tests {
             }
             builder.finish_block();
         }
-        let multi_chunk = builder.finish().unwrap().expect("trigrams should fit");
+        let (multi_chunk, counts_bytes) = builder.finish().unwrap().expect("trigrams should fit");
         let index = TrigramBlockIndex::open(&multi_chunk).unwrap();
         let stored_trigrams = index
             .trigram_to_chunk
@@ -608,11 +644,15 @@ mod tests {
         assert!(index.chunk_offsets.len() > 2, "expected multiple chunks");
         assert!(stored_trigrams < 2_000, "should stop near max_bytes");
         assert!(index.candidate_block_ids(b"aaa").unwrap().is_some());
+        assert_eq!(
+            decode_trigram_counts(&counts_bytes).unwrap(),
+            vec![1; NUM_TRIGRAMS]
+        );
 
         // Tight max_bytes still stores at least 1 trigram.
-        let tiny_budget = build_test_sstable(Some(TrigramIndexOptions {
+        let tiny_budget = build_test_sstable(Some(SSTableTrigramIndexOptions {
             max_bytes: 0,
-            max_occurrence_percent: 25.0,
+            max_occurrence_percent: 25,
         }));
         let tiny_dict =
             Dictionary::<MonotonicU64SSTable>::from_bytes(OwnedBytes::new(tiny_budget)).unwrap();
@@ -629,21 +669,32 @@ mod tests {
             .filter(|&&chunk_idx| chunk_idx != NO_CHUNK)
             .count();
         assert_eq!(tiny_stored, 1);
+        let counts = tiny_dict.trigram_counts().unwrap().unwrap();
+        assert_eq!(counts[trigram_to_id(*b"dat").unwrap() as usize], 10_000);
 
-        // Disabled or 0 eligible trigrams fall back to v3.
-        for options in [
-            None,
-            Some(TrigramIndexOptions {
-                max_bytes: 64_000,
-                max_occurrence_percent: 0.0,
-            }),
-        ] {
-            let bytes = build_test_sstable(options);
-            let version = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap());
-            assert_eq!(version, 3);
-            let dict =
-                Dictionary::<MonotonicU64SSTable>::from_bytes(OwnedBytes::new(bytes)).unwrap();
-            assert!(dict.trigram_index_slice.is_none());
-        }
+        // 0 eligible trigrams omits the trigram index slice while preserving counts for merge.
+        let no_eligible_bytes = build_test_sstable(Some(SSTableTrigramIndexOptions {
+            max_bytes: 64_000,
+            max_occurrence_percent: 0,
+        }));
+        let no_eligible_dict =
+            Dictionary::<MonotonicU64SSTable>::from_bytes(OwnedBytes::new(no_eligible_bytes))
+                .unwrap();
+        assert!(no_eligible_dict.trigram_index_slice.is_none());
+        let counts = no_eligible_dict.trigram_counts().unwrap().unwrap();
+        assert_eq!(counts[trigram_to_id(*b"dat").unwrap() as usize], 10_000);
+
+        // Disabled trigram index falls back to v3.
+        let disabled_bytes = build_test_sstable(None);
+        let version = u32::from_le_bytes(
+            disabled_bytes[disabled_bytes.len() - 4..]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(version, 3);
+        let dict =
+            Dictionary::<MonotonicU64SSTable>::from_bytes(OwnedBytes::new(disabled_bytes)).unwrap();
+        assert!(dict.trigram_index_slice.is_none());
+        assert!(dict.trigram_counts().unwrap().is_none());
     }
 }

@@ -23,6 +23,15 @@ pub(crate) struct JsonPostingsWriter<Rec: Recorder> {
     non_str_posting_writer: SpecializedPostingsWriter<DocIdRecorder>,
 }
 
+impl<Rec: Recorder> JsonPostingsWriter<Rec> {
+    pub(crate) fn new(enable_trigram_counter: bool) -> Self {
+        Self {
+            str_posting_writer: SpecializedPostingsWriter::new(enable_trigram_counter),
+            non_str_posting_writer: SpecializedPostingsWriter::default(),
+        }
+    }
+}
+
 impl<Rec: Recorder> From<JsonPostingsWriter<Rec>> for Box<dyn PostingsWriter> {
     fn from(json_postings_writer: JsonPostingsWriter<Rec>) -> Box<dyn PostingsWriter> {
         Box::new(json_postings_writer)
@@ -103,6 +112,14 @@ impl<Rec: Recorder> PostingsWriter for JsonPostingsWriter<Rec> {
             }
         }
         Ok(())
+    }
+
+    fn trigram_counts(&self) -> Option<Vec<u32>> {
+        self.str_posting_writer.trigram_counts()
+    }
+
+    fn mem_usage(&self) -> usize {
+        self.str_posting_writer.mem_usage()
     }
 
     fn total_num_tokens(&self) -> u64 {

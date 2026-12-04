@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use common::bounds::{TransformBound, transform_bound_inner_res};
 use common::file_slice::FileSlice;
-use common::{BinarySerializable, ByteCount, OwnedBytes};
+use common::{BinarySerializable, ByteCount, HasLen, OwnedBytes};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
 use tantivy_fst::Automaton;
@@ -46,6 +46,7 @@ pub struct Dictionary<TSSTable: SSTable = VoidSSTable> {
     pub sstable_slice: FileSlice,
     pub sstable_index: SSTableIndex,
     pub(crate) trigram_index_slice: Option<FileSlice>,
+    pub(crate) trigram_counts_slice: Option<FileSlice>,
     num_bytes: ByteCount,
     num_terms: u64,
     phantom_data: PhantomData<TSSTable>,
@@ -332,18 +333,26 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
         let num_terms = u64::deserialize(&mut footer_len_bytes)?;
         let version = u32::deserialize(&mut footer_len_bytes)?;
 
-        let (sstable_slice, index_slice, trigram_index_slice) =
+        let (sstable_slice, index_slice, trigram_index_slice, trigram_counts_slice) =
             if version == SSTABLE_VERSION_WITH_TRIGRAM_INDEX {
-                let (body_slice, trigram_index_offset_slice) = main_slice.split_from_end(8);
-                let trigram_index_offset =
-                    u64::deserialize(&mut trigram_index_offset_slice.read_bytes()?)?;
+                let (body_slice, offsets_slice) = main_slice.split_from_end(16);
+                let mut offsets_bytes = offsets_slice.read_bytes()?;
+                let trigram_index_offset = u64::deserialize(&mut offsets_bytes)?;
+                let trigram_counts_offset = u64::deserialize(&mut offsets_bytes)?;
                 let (sstable_slice, rest) = body_slice.split(index_offset as usize);
-                let (index_slice, trigram_index_slice) =
+                let (index_slice, trigram_rest) =
                     rest.split((trigram_index_offset - index_offset) as usize);
-                (sstable_slice, index_slice, Some(trigram_index_slice))
+                let (trigram_index_slice, trigram_counts_slice) =
+                    trigram_rest.split((trigram_counts_offset - trigram_index_offset) as usize);
+                (
+                    sstable_slice,
+                    index_slice,
+                    (!trigram_index_slice.is_empty()).then_some(trigram_index_slice),
+                    (!trigram_counts_slice.is_empty()).then_some(trigram_counts_slice),
+                )
             } else {
                 let (sstable_slice, index_slice) = main_slice.split(index_offset as usize);
-                (sstable_slice, index_slice, None)
+                (sstable_slice, index_slice, None, None)
             };
 
         let sstable_index_bytes = index_slice.read_bytes()?;
@@ -353,10 +362,21 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
             sstable_slice,
             sstable_index,
             trigram_index_slice,
+            trigram_counts_slice,
             num_bytes,
             num_terms,
             phantom_data: PhantomData,
         })
+    }
+
+    /// Returns the stored per-trigram counts indexed by [`crate::trigram_to_id`],
+    /// or `None` when this dictionary has no stored trigram counts.
+    pub fn trigram_counts(&self) -> io::Result<Option<Vec<u32>>> {
+        let Some(slice) = &self.trigram_counts_slice else {
+            return Ok(None);
+        };
+        let bytes = slice.read_bytes()?;
+        trigram_index::decode_trigram_counts(&bytes).map(Some)
     }
 
     /// Creates a term dictionary from the supplied bytes.
@@ -670,10 +690,7 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
 
     /// Returns a search builder, to stream all of the terms
     /// within the Automaton
-    pub fn search<'a, A: Automaton + 'a>(
-        &'a self,
-        automaton: A,
-    ) -> StreamerBuilder<'a, TSSTable, A>
+    pub fn search<'a, A: Automaton + 'a>(&'a self, automaton: A) -> StreamerBuilder<'a, TSSTable, A>
     where
         A::State: Clone,
     {

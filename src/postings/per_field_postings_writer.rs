@@ -26,21 +26,34 @@ impl PerFieldPostingsWriter {
     pub(crate) fn get_for_field_mut(&mut self, field: Field) -> &mut dyn PostingsWriter {
         self.per_field_postings_writers[field.field_id() as usize].as_mut()
     }
+
+    pub(crate) fn mem_usage(&self) -> usize {
+        self.per_field_postings_writers
+            .iter()
+            .map(|writer| writer.mem_usage())
+            .sum()
+    }
 }
 
 fn posting_writer_from_field_entry(field_entry: &FieldEntry) -> Box<dyn PostingsWriter> {
+    let enable_trigram_counter = field_entry
+        .field_type()
+        .sstable_trigram_index_options()
+        .is_some();
     match *field_entry.field_type() {
         FieldType::Str(ref text_options) => text_options
             .get_indexing_options()
             .map(|indexing_options| match indexing_options.index_option() {
                 IndexRecordOption::Basic => {
-                    SpecializedPostingsWriter::<DocIdRecorder>::default().into()
+                    SpecializedPostingsWriter::<DocIdRecorder>::new(enable_trigram_counter).into()
                 }
                 IndexRecordOption::WithFreqs => {
-                    SpecializedPostingsWriter::<TermFrequencyRecorder>::default().into()
+                    SpecializedPostingsWriter::<TermFrequencyRecorder>::new(enable_trigram_counter)
+                        .into()
                 }
                 IndexRecordOption::WithFreqsAndPositions => {
-                    SpecializedPostingsWriter::<TfAndPositionRecorder>::default().into()
+                    SpecializedPostingsWriter::<TfAndPositionRecorder>::new(enable_trigram_counter)
+                        .into()
                 }
             })
             .unwrap_or_else(|| SpecializedPostingsWriter::<DocIdRecorder>::default().into()),
@@ -56,13 +69,15 @@ fn posting_writer_from_field_entry(field_entry: &FieldEntry) -> Box<dyn Postings
             if let Some(text_indexing_option) = json_object_options.get_text_indexing_options() {
                 match text_indexing_option.index_option() {
                     IndexRecordOption::Basic => {
-                        JsonPostingsWriter::<DocIdRecorder>::default().into()
+                        JsonPostingsWriter::<DocIdRecorder>::new(enable_trigram_counter).into()
                     }
                     IndexRecordOption::WithFreqs => {
-                        JsonPostingsWriter::<TermFrequencyRecorder>::default().into()
+                        JsonPostingsWriter::<TermFrequencyRecorder>::new(enable_trigram_counter)
+                            .into()
                     }
                     IndexRecordOption::WithFreqsAndPositions => {
-                        JsonPostingsWriter::<TfAndPositionRecorder>::default().into()
+                        JsonPostingsWriter::<TfAndPositionRecorder>::new(enable_trigram_counter)
+                            .into()
                     }
                 }
             } else {
