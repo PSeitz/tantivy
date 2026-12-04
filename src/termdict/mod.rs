@@ -160,16 +160,33 @@ impl TermDictionary {
         self.0.search(automaton)
     }
 
+    /// Asynchronously resolves candidate SSTable block IDs from the trigram block index for
+    /// `required_substrings`, returning `None` when no stored trigram applies.
+    #[cfg(feature = "quickwit")]
+    pub(crate) async fn trigram_candidate_block_ids_async(
+        &self,
+        required_substrings: &[impl AsRef<[u8]>],
+    ) -> io::Result<Option<Vec<u32>>> {
+        self.0
+            .trigram_candidate_block_ids_async(required_substrings)
+            .await
+    }
+
     /// Returns the byte ranges and first term ordinals of blocks that may contain a matching
     /// term, in dictionary order.
     #[cfg(feature = "quickwit")]
     pub(crate) fn candidate_block_ranges(
         &self,
         automaton: &impl Automaton,
+        candidate_block_ids: Option<&[u32]>,
     ) -> (Vec<std::ops::Range<usize>>, Vec<TermOrdinal>) {
         self.0
             .sstable_index
             .get_block_for_automaton(automaton)
+            .filter(|(block_id, _)| {
+                candidate_block_ids
+                    .is_none_or(|candidates| candidates.binary_search(&(*block_id as u32)).is_ok())
+            })
             .map(|(_, block)| (block.byte_range, block.first_ordinal))
             .unzip()
     }
