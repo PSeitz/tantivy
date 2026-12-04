@@ -45,10 +45,12 @@ mod delta;
 mod dictionary;
 pub mod merge;
 mod streamer;
+mod trigram_index;
 pub mod value;
 
 mod index;
 pub use index::{BlockAddr, SSTableIndex, SSTableIndexBuilder};
+pub use trigram_index::{NUM_TRIGRAMS, TrigramIndexOptions, trigram_to_id};
 pub(crate) mod vint;
 pub use common::{KeyTracking, WithoutKeys};
 pub use dictionary::{Dictionary, TermOrdHit};
@@ -56,6 +58,7 @@ pub use streamer::{Streamer, StreamerBuilder};
 
 mod block_reader;
 use common::{BinarySerializable, OwnedBytes};
+use trigram_index::TrigramBlockIndexBuilder;
 use value::{VecU32ValueReader, VecU32ValueWriter};
 
 pub use self::block_reader::BlockReader;
@@ -68,6 +71,7 @@ pub type TermOrdinal = u64;
 
 const DEFAULT_KEY_CAPACITY: usize = 50;
 const SSTABLE_VERSION: u32 = 3;
+const SSTABLE_VERSION_WITH_TRIGRAM_INDEX: u32 = 4;
 
 /// Given two byte string returns the length of
 /// the longest common prefix.
@@ -224,6 +228,7 @@ where W: io::Write
     delta_writer: DeltaWriter<W, TValueWriter>,
     num_terms: u64,
     first_ordinal_of_the_block: u64,
+    trigram_index_builder: Option<TrigramBlockIndexBuilder>,
 }
 
 impl<W, TValueWriter> Writer<W, TValueWriter>
@@ -247,7 +252,21 @@ where
             index_builder: SSTableIndexBuilder::default(),
             delta_writer: DeltaWriter::new(wrt),
             first_ordinal_of_the_block: 0u64,
+            trigram_index_builder: None,
         }
+    }
+
+    /// Enables building a trigram block index using caller-supplied priority scores indexed by
+    /// [`trigram_to_id`] (length [`NUM_TRIGRAMS`]).
+    ///
+    /// Higher-scoring trigrams are kept first when limited by `options.max_bytes`.
+    /// Must be called before inserting any keys.
+    pub fn enable_trigram_index(&mut self, options: TrigramIndexOptions, trigram_scores: Vec<u32>) {
+        assert_eq!(
+            self.num_terms, 0,
+            "trigram index must be enabled before inserting keys"
+        );
+        self.trigram_index_builder = Some(TrigramBlockIndexBuilder::new(options, trigram_scores));
     }
 
     /// Set the target block length.
@@ -318,6 +337,9 @@ where
     #[doc(hidden)]
     #[inline]
     pub fn insert_value(&mut self, value: &TValueWriter::Value) -> io::Result<()> {
+        if let Some(trigram_index_builder) = &mut self.trigram_index_builder {
+            trigram_index_builder.add_key(&self.previous_key);
+        }
         self.delta_writer.write_value(value);
         self.num_terms += 1u64;
         self.flush_block_if_required()
@@ -330,6 +352,9 @@ where
                 byte_range,
                 self.first_ordinal_of_the_block,
             );
+            if let Some(trigram_index_builder) = &mut self.trigram_index_builder {
+                trigram_index_builder.finish_block();
+            }
             self.first_ordinal_of_the_block = self.num_terms;
             self.previous_key.clear();
         }
@@ -343,6 +368,9 @@ where
                 byte_range,
                 self.first_ordinal_of_the_block,
             );
+            if let Some(trigram_index_builder) = &mut self.trigram_index_builder {
+                trigram_index_builder.finish_block();
+            }
             self.first_ordinal_of_the_block = self.num_terms;
         }
         let mut wrt = self.delta_writer.finish();
@@ -353,10 +381,23 @@ where
 
         let fst_len: u64 = self.index_builder.serialize(&mut wrt)?;
         wrt.write_all(&fst_len.to_le_bytes())?;
+
+        let trigram_index_bytes = self
+            .trigram_index_builder
+            .map(TrigramBlockIndexBuilder::finish)
+            .transpose()?
+            .flatten();
+        let version = if let Some(trigram_index_bytes) = trigram_index_bytes {
+            let trigram_index_offset = wrt.written_bytes();
+            wrt.write_all(&trigram_index_bytes)?;
+            wrt.write_all(&trigram_index_offset.to_le_bytes())?;
+            SSTABLE_VERSION_WITH_TRIGRAM_INDEX
+        } else {
+            SSTABLE_VERSION
+        };
         wrt.write_all(&offset.to_le_bytes())?;
         wrt.write_all(&self.num_terms.to_le_bytes())?;
-
-        SSTABLE_VERSION.serialize(&mut wrt)?;
+        version.serialize(&mut wrt)?;
 
         let wrt = wrt.finish();
         Ok(wrt.into_inner()?)
