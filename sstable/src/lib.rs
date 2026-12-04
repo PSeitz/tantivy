@@ -50,7 +50,7 @@ pub mod value;
 
 mod index;
 pub use index::{BlockAddr, SSTableIndex, SSTableIndexBuilder};
-pub use trigram_index::{NUM_TRIGRAMS, TrigramIndexOptions, trigram_to_id};
+pub use trigram_index::{NUM_TRIGRAMS, SSTableTrigramIndexOptions, trigram_to_id};
 pub(crate) mod vint;
 pub use common::{KeyTracking, WithoutKeys};
 pub use dictionary::{Dictionary, TermOrdHit};
@@ -188,7 +188,8 @@ pub struct Reader<TValueReader> {
 }
 
 impl<TValueReader> Reader<TValueReader>
-where TValueReader: ValueReader
+where
+    TValueReader: ValueReader,
 {
     pub fn advance(&mut self) -> io::Result<bool> {
         if !self.delta_reader.advance()? {
@@ -221,7 +222,8 @@ impl<TValueReader> AsRef<[u8]> for Reader<TValueReader> {
 }
 
 pub struct Writer<W, TValueWriter>
-where W: io::Write
+where
+    W: io::Write,
 {
     previous_key: Vec<u8>,
     index_builder: SSTableIndexBuilder,
@@ -256,17 +258,21 @@ where
         }
     }
 
-    /// Enables building a trigram block index using caller-supplied priority scores indexed by
+    /// Enables building a trigram block index using caller-supplied per-trigram counts indexed by
     /// [`trigram_to_id`] (length [`NUM_TRIGRAMS`]).
     ///
-    /// Higher-scoring trigrams are kept first when limited by `options.max_bytes`.
+    /// Trigrams with higher counts are kept first when limited by `options.max_bytes`.
     /// Must be called before inserting any keys.
-    pub fn enable_trigram_index(&mut self, options: TrigramIndexOptions, trigram_scores: Vec<u32>) {
+    pub fn enable_trigram_index(
+        &mut self,
+        options: SSTableTrigramIndexOptions,
+        trigram_counts: Vec<u32>,
+    ) {
         assert_eq!(
             self.num_terms, 0,
             "trigram index must be enabled before inserting keys"
         );
-        self.trigram_index_builder = Some(TrigramBlockIndexBuilder::new(options, trigram_scores));
+        self.trigram_index_builder = Some(TrigramBlockIndexBuilder::new(options, trigram_counts));
     }
 
     /// Set the target block length.
@@ -382,15 +388,18 @@ where
         let fst_len: u64 = self.index_builder.serialize(&mut wrt)?;
         wrt.write_all(&fst_len.to_le_bytes())?;
 
-        let trigram_index_bytes = self
+        let trigram_sections = self
             .trigram_index_builder
             .map(TrigramBlockIndexBuilder::finish)
             .transpose()?
             .flatten();
-        let version = if let Some(trigram_index_bytes) = trigram_index_bytes {
+        let version = if let Some((trigram_index_bytes, trigram_counts_bytes)) = trigram_sections {
             let trigram_index_offset = wrt.written_bytes();
             wrt.write_all(&trigram_index_bytes)?;
+            let trigram_counts_offset = wrt.written_bytes();
+            wrt.write_all(&trigram_counts_bytes)?;
             wrt.write_all(&trigram_index_offset.to_le_bytes())?;
+            wrt.write_all(&trigram_counts_offset.to_le_bytes())?;
             SSTABLE_VERSION_WITH_TRIGRAM_INDEX
         } else {
             SSTABLE_VERSION
