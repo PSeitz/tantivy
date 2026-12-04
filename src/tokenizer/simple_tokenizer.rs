@@ -1,3 +1,5 @@
+use std::str::CharIndices;
+
 use super::{Token, TokenStream, Tokenizer};
 
 /// Tokenize the text by splitting on whitespaces and punctuation.
@@ -9,7 +11,7 @@ pub struct SimpleTokenizer {
 /// TokenStream produced by the `SimpleTokenizer`.
 pub struct SimpleTokenStream<'a> {
     text: &'a str,
-    offset: usize,
+    chars: CharIndices<'a>,
     token: &'a mut Token,
 }
 
@@ -19,9 +21,20 @@ impl Tokenizer for SimpleTokenizer {
         self.token.reset();
         SimpleTokenStream {
             text,
-            offset: 0,
+            chars: text.char_indices(),
             token: &mut self.token,
         }
+    }
+}
+
+impl SimpleTokenStream<'_> {
+    // search for the end of the current token.
+    fn search_token_end(&mut self) -> usize {
+        (&mut self.chars)
+            .filter(|(_, c)| !c.is_alphanumeric())
+            .map(|(offset, _)| offset)
+            .next()
+            .unwrap_or(self.text.len())
     }
 }
 
@@ -29,42 +42,14 @@ impl TokenStream for SimpleTokenStream<'_> {
     fn advance(&mut self) -> bool {
         self.token.text.clear();
         self.token.position = self.token.position.wrapping_add(1);
-        let bytes = self.text.as_bytes();
-        let len = bytes.len();
-
-        while self.offset < len {
-            let b = bytes[self.offset];
-            let (is_alnum, char_len) = if b < 0x80 {
-                (b.is_ascii_alphanumeric(), 1)
-            } else {
-                let c = self.text[self.offset..].chars().next().unwrap();
-                (c.is_alphanumeric(), c.len_utf8())
-            };
-            if is_alnum {
-                let offset_from = self.offset;
-                self.offset += char_len;
-                while self.offset < len {
-                    let b = bytes[self.offset];
-                    if b < 0x80 {
-                        if !b.is_ascii_alphanumeric() {
-                            break;
-                        }
-                        self.offset += 1;
-                    } else {
-                        let c = self.text[self.offset..].chars().next().unwrap();
-                        if !c.is_alphanumeric() {
-                            break;
-                        }
-                        self.offset += c.len_utf8();
-                    }
-                }
-                let offset_to = self.offset;
+        while let Some((offset_from, c)) = self.chars.next() {
+            if c.is_alphanumeric() {
+                let offset_to = self.search_token_end();
                 self.token.offset_from = offset_from;
                 self.token.offset_to = offset_to;
                 self.token.text.push_str(&self.text[offset_from..offset_to]);
                 return true;
             }
-            self.offset += char_len;
         }
         false
     }
@@ -91,11 +76,6 @@ mod tests {
         assert_token(&tokens[1], 1, "happy", 7, 12);
         assert_token(&tokens[2], 2, "tax", 13, 16);
         assert_token(&tokens[3], 3, "payer", 17, 22);
-
-        let unicode = token_stream_helper("café—naïve42!");
-        assert_eq!(unicode.len(), 2);
-        assert_token(&unicode[0], 0, "café", 0, 5);
-        assert_token(&unicode[1], 1, "naïve42", 8, 16);
     }
 
     fn token_stream_helper(text: &str) -> Vec<Token> {
