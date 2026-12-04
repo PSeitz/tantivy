@@ -11,7 +11,7 @@ const NO_CHUNK: u8 = u8::MAX;
 const NUM_LETTERS: usize = 26;
 const NUM_DIGITS: usize = 10;
 const NUM_LETTER_TRIGRAMS: usize = NUM_LETTERS.pow(3);
-/// Number of trigrams (`[a-z]^3` and `[0-9]^3`) mapped by [`trigram_to_id`].
+/// Number of trigrams (case-insensitive `[a-z]^3` and `[0-9]^3`) mapped by [`trigram_to_id`].
 pub const NUM_TRIGRAMS: usize = NUM_LETTER_TRIGRAMS + NUM_DIGITS.pow(3);
 
 /// Encodes three bytes in `base..base + radix` as a 3-digit base-`radix` integer.
@@ -21,11 +21,12 @@ fn encode_trigram(trigram: [u8; 3], base: u8, radix: usize) -> usize {
     (a * radix + b) * radix + c
 }
 
-/// Maps a trigram in `[a-z]^3` or `[0-9]^3` to an ID in `0..NUM_TRIGRAMS`.
+/// Maps an ASCII letter trigram (case-insensitive) or digit trigram to an ID in `0..NUM_TRIGRAMS`.
 #[inline]
 pub fn trigram_to_id(trigram: [u8; 3]) -> Option<u16> {
-    if trigram.iter().all(u8::is_ascii_lowercase) {
-        Some(encode_trigram(trigram, b'a', NUM_LETTERS) as u16)
+    if trigram.iter().all(u8::is_ascii_alphabetic) {
+        let lower = trigram.map(|byte| byte.to_ascii_lowercase());
+        Some(encode_trigram(lower, b'a', NUM_LETTERS) as u16)
     } else if trigram.iter().all(u8::is_ascii_digit) {
         Some((NUM_LETTER_TRIGRAMS + encode_trigram(trigram, b'0', NUM_DIGITS)) as u16)
     } else {
@@ -254,10 +255,15 @@ fn read_vint(data: &mut &[u8]) -> u64 {
     value
 }
 
-pub(crate) fn contains_trigram(substring: &[u8]) -> bool {
-    substring
-        .windows(3)
-        .any(|w| trigram_to_id([w[0], w[1], w[2]]).is_some())
+fn substring_trigram_ids(substrings: &[impl AsRef<[u8]>]) -> impl Iterator<Item = u16> + '_ {
+    substrings
+        .iter()
+        .flat_map(|substring| substring.as_ref().windows(3))
+        .filter_map(|w| trigram_to_id([w[0], w[1], w[2]]))
+}
+
+pub(crate) fn contains_trigram(substrings: &[impl AsRef<[u8]>]) -> bool {
+    substring_trigram_ids(substrings).next().is_some()
 }
 
 /// Maps stored trigrams to the SSTable block IDs containing them.
@@ -289,12 +295,13 @@ impl<'a> TrigramBlockIndex<'a> {
         })
     }
 
-    /// Returns the sorted SSTable block IDs that contain every stored trigram of `substring`,
-    /// or `None` when none of `substring`'s trigrams are stored.
-    pub(crate) fn candidate_block_ids(&self, substring: &[u8]) -> io::Result<Option<Vec<u32>>> {
-        let mut trigrams_by_chunk: Vec<(u8, u16)> = substring
-            .windows(3)
-            .filter_map(|w| trigram_to_id([w[0], w[1], w[2]]))
+    /// Returns the sorted SSTable block IDs that contain every stored trigram across `substrings`,
+    /// or `None` when none of those trigrams are stored.
+    pub(crate) fn candidate_block_ids(
+        &self,
+        substrings: &[impl AsRef<[u8]>],
+    ) -> io::Result<Option<Vec<u32>>> {
+        let mut trigrams_by_chunk: Vec<(u8, u16)> = substring_trigram_ids(substrings)
             .filter_map(|trigram_id| {
                 let chunk_idx = self.trigram_to_chunk[trigram_id as usize];
                 (chunk_idx != NO_CHUNK).then_some((chunk_idx, trigram_id))
@@ -506,7 +513,9 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), NUM_TRIGRAMS);
-        for invalid in [*b"a1b", *b"a b", *b"FOO", *b"a_b"] {
+        assert_eq!(trigram_to_id(*b"FOO"), trigram_to_id(*b"foo"));
+        assert_eq!(trigram_to_id(*b"FoO"), trigram_to_id(*b"foo"));
+        for invalid in [*b"a1b", *b"a b", *b"a_b"] {
             assert_eq!(trigram_to_id(invalid), None);
         }
     }
@@ -643,7 +652,11 @@ mod tests {
             .count();
         assert!(index.chunk_offsets.len() > 2, "expected multiple chunks");
         assert!(stored_trigrams < 2_000, "should stop near max_bytes");
-        assert!(index.candidate_block_ids(b"aaa").unwrap().is_some());
+        assert!(index.candidate_block_ids(&[b"aaa"]).unwrap().is_some());
+        assert_eq!(
+            index.candidate_block_ids(&[b"AAA"]).unwrap(),
+            index.candidate_block_ids(&[b"aaa"]).unwrap()
+        );
         assert_eq!(
             decode_trigram_counts(&counts_bytes).unwrap(),
             vec![1; NUM_TRIGRAMS]
