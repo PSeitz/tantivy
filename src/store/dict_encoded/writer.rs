@@ -106,6 +106,73 @@ struct DictValueSpan {
     first_path_id: u32,
 }
 
+const DICT_SCORE_INIT: u8 = 16;
+const DICT_SCORE_MAX: u8 = 64;
+const DICT_BYPASS_START: u8 = 128;
+const DICT_BYPASS_PROBE: u8 = 191;
+
+#[inline]
+fn fx_hash_bytes(bytes: &[u8]) -> u64 {
+    let mut hasher = FxHasher::default();
+    hasher.write(bytes);
+    hasher.finish()
+}
+
+#[inline]
+fn fx_hash_tagged(code: u8, bytes: &[u8]) -> u64 {
+    let mut hasher = FxHasher::default();
+    hasher.write_u8(code);
+    hasher.write(bytes);
+    hasher.finish()
+}
+
+#[inline]
+fn should_probe_cache(state: &mut u8) -> bool {
+    let current = *state;
+    if current == 0 {
+        *state = DICT_BYPASS_START;
+        false
+    } else if current >= DICT_BYPASS_START {
+        if current == DICT_BYPASS_PROBE {
+            *state = DICT_BYPASS_START;
+            true
+        } else {
+            *state = current + 1;
+            false
+        }
+    } else {
+        true
+    }
+}
+
+#[inline]
+fn record_cache_result(state: &mut u8, hit: bool) {
+    if hit {
+        *state = if *state >= DICT_BYPASS_START {
+            DICT_SCORE_INIT
+        } else {
+            (*state + 8).min(DICT_SCORE_MAX)
+        };
+    } else if *state < DICT_BYPASS_START {
+        *state = state.saturating_sub(1);
+    }
+}
+
+#[inline]
+fn vint_encoded_len(len: usize) -> usize {
+    if len < 128 {
+        1
+    } else if len < (1 << 14) {
+        2
+    } else if len < (1 << 21) {
+        3
+    } else if len < (1 << 28) {
+        4
+    } else {
+        5
+    }
+}
+
 /// Block-global value dictionary using a fixed-size 2-way set-associative cache.
 ///
 /// Each 64-bit cache word packs `(generation << 48) | (hash_tag << 32) | value_id`.
@@ -116,6 +183,9 @@ struct ValueDict {
     spans: Vec<DictValueSpan>,
     sets: Vec<[u64; 2]>,
     generation: u16,
+    null_id: u32,
+    false_id: u32,
+    true_id: u32,
 }
 
 impl Default for ValueDict {
@@ -125,6 +195,9 @@ impl Default for ValueDict {
             spans: Vec::new(),
             sets: vec![[0u64; 2]; DICT_SET_COUNT],
             generation: 1,
+            null_id: EMPTY_BUCKET,
+            false_id: EMPTY_BUCKET,
+            true_id: EMPTY_BUCKET,
         }
     }
 }
@@ -148,6 +221,12 @@ impl ValueDict {
         if self.spans.len() != spans_len {
             self.bytes.truncate(bytes_len);
             self.spans.truncate(spans_len);
+            let limit = spans_len as u32;
+            for slot in [&mut self.null_id, &mut self.false_id, &mut self.true_id] {
+                if *slot != EMPTY_BUCKET && *slot >= limit {
+                    *slot = EMPTY_BUCKET;
+                }
+            }
             self.bump_generation();
         }
     }
@@ -155,31 +234,23 @@ impl ValueDict {
     fn take_values(&mut self) -> (Vec<u8>, Vec<DictValueSpan>) {
         let bytes = std::mem::take(&mut self.bytes);
         let spans = std::mem::take(&mut self.spans);
+        self.null_id = EMPTY_BUCKET;
+        self.false_id = EMPTY_BUCKET;
+        self.true_id = EMPTY_BUCKET;
         self.bump_generation();
         (bytes, spans)
     }
 
     #[inline]
-    fn intern(&mut self, path_id: u32, value: &[u8]) -> u32 {
-        if value.len() > MAX_DICT_CACHE_VALUE_LEN {
-            return self.push_unique(path_id, value);
-        }
-        let hash = IdHashTable::hash(value);
+    fn span_bytes(&self, id: u32) -> &[u8] {
+        let span = self.spans[id as usize];
+        &self.bytes[span.start as usize..span.end as usize]
+    }
+
+    #[inline]
+    fn insert_cache(&mut self, hash: u64, want_upper: u64, id: u32) {
         let set_idx = (hash as usize) & DICT_SET_MASK;
-        let want_upper = ((self.generation as u64) << 48) | (((hash >> 16) & 0xffff) << 32);
-
         let set = self.sets[set_idx];
-        for word in set {
-            if (word & 0xffff_ffff_0000_0000) == want_upper {
-                let id = word as u32;
-                let span = self.spans[id as usize];
-                if &self.bytes[span.start as usize..span.end as usize] == value {
-                    return id;
-                }
-            }
-        }
-
-        let id = self.push_unique(path_id, value);
         let way = if (set[0] >> 48) as u16 != self.generation {
             0
         } else if (set[1] >> 48) as u16 != self.generation {
@@ -188,6 +259,249 @@ impl ValueDict {
             ((hash >> 32) & 1) as usize
         };
         self.sets[set_idx][way] = want_upper | (id as u64);
+    }
+
+    #[inline]
+    fn intern_const(&mut self, path_id: u32, slot: u8, encoded: &[u8]) -> (u32, usize) {
+        let cached = match slot {
+            0 => self.null_id,
+            1 => self.false_id,
+            _ => self.true_id,
+        };
+        if cached != EMPTY_BUCKET {
+            return (cached, encoded.len());
+        }
+        let id = self.push_unique(path_id, encoded);
+        match slot {
+            0 => self.null_id = id,
+            1 => self.false_id = id,
+            _ => self.true_id = id,
+        }
+        (id, encoded.len())
+    }
+
+    #[inline]
+    fn intern(&mut self, path_id: u32, value: &[u8]) -> u32 {
+        if value.len() > MAX_DICT_CACHE_VALUE_LEN {
+            return self.push_unique(path_id, value);
+        }
+        let hash = fx_hash_bytes(value);
+        let set_idx = (hash as usize) & DICT_SET_MASK;
+        let want_upper = ((self.generation as u64) << 48) | (((hash >> 16) & 0xffff) << 32);
+
+        for word in self.sets[set_idx] {
+            if (word & 0xffff_ffff_0000_0000) == want_upper {
+                let id = word as u32;
+                if self.span_bytes(id) == value {
+                    return id;
+                }
+            }
+        }
+
+        let id = self.push_unique(path_id, value);
+        self.insert_cache(hash, want_upper, id);
+        id
+    }
+
+    #[inline]
+    fn intern_encoded_with_mru(
+        &mut self,
+        path_id: u32,
+        value: &[u8],
+        last_value_id: &mut u32,
+        dict_state: &mut u8,
+    ) -> (u32, usize) {
+        let len = value.len();
+        if len > MAX_DICT_CACHE_VALUE_LEN {
+            return (self.push_unique(path_id, value), len);
+        }
+        let last_id = *last_value_id;
+        if last_id != EMPTY_BUCKET && self.span_bytes(last_id) == value {
+            record_cache_result(dict_state, true);
+            return (last_id, len);
+        }
+        if !should_probe_cache(dict_state) {
+            let id = self.push_unique(path_id, value);
+            *last_value_id = id;
+            return (id, len);
+        }
+        let hash = fx_hash_bytes(value);
+        let set_idx = (hash as usize) & DICT_SET_MASK;
+        let want_upper = ((self.generation as u64) << 48) | (((hash >> 16) & 0xffff) << 32);
+
+        for word in self.sets[set_idx] {
+            if (word & 0xffff_ffff_0000_0000) == want_upper {
+                let id = word as u32;
+                if self.span_bytes(id) == value {
+                    record_cache_result(dict_state, true);
+                    *last_value_id = id;
+                    return (id, len);
+                }
+            }
+        }
+
+        record_cache_result(dict_state, false);
+        let id = self.push_unique(path_id, value);
+        self.insert_cache(hash, want_upper, id);
+        *last_value_id = id;
+        (id, len)
+    }
+
+    #[inline]
+    fn intern_tagged_bytes(
+        &mut self,
+        path_id: u32,
+        code: u8,
+        bytes: &[u8],
+        last_value_id: &mut u32,
+        dict_state: &mut u8,
+    ) -> (u32, usize) {
+        let header_len = 1 + vint_encoded_len(bytes.len());
+        let encoded_len = header_len + bytes.len();
+        if bytes.len() > MAX_DICT_CACHE_VALUE_LEN {
+            let id = self.push_tagged_bytes(path_id, code, bytes);
+            return (id, encoded_len);
+        }
+        let last_id = *last_value_id;
+        if last_id != EMPTY_BUCKET {
+            let span = self.span_bytes(last_id);
+            if span.len() == encoded_len && span[0] == code && &span[header_len..] == bytes {
+                record_cache_result(dict_state, true);
+                return (last_id, encoded_len);
+            }
+        }
+        if !should_probe_cache(dict_state) {
+            let id = self.push_tagged_bytes(path_id, code, bytes);
+            *last_value_id = id;
+            return (id, encoded_len);
+        }
+        let hash = fx_hash_tagged(code, bytes);
+        let set_idx = (hash as usize) & DICT_SET_MASK;
+        let want_upper = ((self.generation as u64) << 48) | (((hash >> 16) & 0xffff) << 32);
+
+        for word in self.sets[set_idx] {
+            if (word & 0xffff_ffff_0000_0000) == want_upper {
+                let id = word as u32;
+                let span = self.span_bytes(id);
+                if span.len() == encoded_len && span[0] == code && &span[header_len..] == bytes {
+                    record_cache_result(dict_state, true);
+                    *last_value_id = id;
+                    return (id, encoded_len);
+                }
+            }
+        }
+
+        record_cache_result(dict_state, false);
+        let id = self.push_tagged_bytes(path_id, code, bytes);
+        self.insert_cache(hash, want_upper, id);
+        *last_value_id = id;
+        (id, encoded_len)
+    }
+
+    #[inline]
+    fn intern_path_item(
+        &mut self,
+        path_id: u32,
+        item: PathItem<'_>,
+        last_value_id: &mut u32,
+        dict_state: &mut u8,
+        fallback_buf: &mut Vec<u8>,
+    ) -> (u32, usize) {
+        match item {
+            PathItem::Leaf(ReferenceValueLeaf::Null) => {
+                self.intern_const(path_id, 0, &[type_codes::NULL_CODE])
+            }
+            PathItem::Leaf(ReferenceValueLeaf::Bool(false)) => {
+                self.intern_const(path_id, 1, &[type_codes::BOOL_CODE, 0])
+            }
+            PathItem::Leaf(ReferenceValueLeaf::Bool(true)) => {
+                self.intern_const(path_id, 2, &[type_codes::BOOL_CODE, 1])
+            }
+            PathItem::Leaf(ReferenceValueLeaf::Str(val)) => self.intern_tagged_bytes(
+                path_id,
+                type_codes::TEXT_CODE,
+                val.as_bytes(),
+                last_value_id,
+                dict_state,
+            ),
+            PathItem::Leaf(ReferenceValueLeaf::PreTokStr(pt)) => self.intern_tagged_bytes(
+                path_id,
+                type_codes::TEXT_CODE,
+                pt.text.as_bytes(),
+                last_value_id,
+                dict_state,
+            ),
+            PathItem::Leaf(ReferenceValueLeaf::Bytes(val)) => self.intern_tagged_bytes(
+                path_id,
+                type_codes::BYTES_CODE,
+                val,
+                last_value_id,
+                dict_state,
+            ),
+            PathItem::Leaf(ReferenceValueLeaf::U64(val)) => {
+                let mut buf = [0u8; 9];
+                buf[0] = type_codes::U64_CODE;
+                buf[1..].copy_from_slice(&val.to_le_bytes());
+                self.intern_encoded_with_mru(path_id, &buf, last_value_id, dict_state)
+            }
+            PathItem::Leaf(ReferenceValueLeaf::I64(val)) => {
+                let mut buf = [0u8; 9];
+                buf[0] = type_codes::I64_CODE;
+                buf[1..].copy_from_slice(&val.to_le_bytes());
+                self.intern_encoded_with_mru(path_id, &buf, last_value_id, dict_state)
+            }
+            PathItem::Leaf(ReferenceValueLeaf::F64(val)) => {
+                let mut buf = [0u8; 9];
+                buf[0] = type_codes::F64_CODE;
+                buf[1..].copy_from_slice(&f64_to_u64(val).to_le_bytes());
+                self.intern_encoded_with_mru(path_id, &buf, last_value_id, dict_state)
+            }
+            PathItem::Leaf(ReferenceValueLeaf::Date(val)) => {
+                let mut buf = [0u8; 9];
+                buf[0] = type_codes::DATE_CODE;
+                buf[1..].copy_from_slice(&val.into_timestamp_nanos().to_le_bytes());
+                self.intern_encoded_with_mru(path_id, &buf, last_value_id, dict_state)
+            }
+            PathItem::Leaf(ReferenceValueLeaf::IpAddr(val)) => {
+                let mut buf = [0u8; 17];
+                buf[0] = type_codes::IP_CODE;
+                buf[1..].copy_from_slice(&val.to_u128().to_le_bytes());
+                self.intern_encoded_with_mru(path_id, &buf, last_value_id, dict_state)
+            }
+            PathItem::EmptyObject => self.intern_encoded_with_mru(
+                path_id,
+                &[type_codes::OBJECT_CODE, 0x80],
+                last_value_id,
+                dict_state,
+            ),
+            PathItem::Array(0) => self.intern_encoded_with_mru(
+                path_id,
+                &[type_codes::ARRAY_CODE, 0x80],
+                last_value_id,
+                dict_state,
+            ),
+            PathItem::Leaf(other) => {
+                fallback_buf.clear();
+                BinaryValueSerializer::new(fallback_buf)
+                    .serialize_value(ReferenceValue::Leaf::<&OwnedValue>(other))
+                    .unwrap();
+                self.intern_encoded_with_mru(path_id, fallback_buf, last_value_id, dict_state)
+            }
+            PathItem::Array(_) => unreachable!("non-empty arrays store leaf items"),
+        }
+    }
+
+    #[inline]
+    fn push_tagged_bytes(&mut self, path_id: u32, code: u8, bytes: &[u8]) -> u32 {
+        let start = self.bytes.len() as u32;
+        write_v2_len_bytes(&mut self.bytes, code, bytes);
+        let end = self.bytes.len() as u32;
+        let id = self.spans.len() as u32;
+        self.spans.push(DictValueSpan {
+            start,
+            end,
+            first_path_id: path_id,
+        });
         id
     }
 
@@ -258,6 +572,8 @@ pub(crate) struct DictEncodedBlockBuilder {
     col_value_counts: Vec<u32>,
     col_row_counts: Vec<u32>,
     col_multi_value_counts: Vec<Vec<u32>>,
+    col_last_value_id: Vec<u32>,
+    col_dict_state: Vec<u8>,
     value_pairs: Vec<(u32, u32)>,
 
     /// Per-path `(doc_gen << 32) | staged_col_idx` for O(1) duplicate-path merging within a doc.
@@ -338,6 +654,8 @@ impl DictEncodedBlockBuilder {
         self.doc_path_to_block_path.clear();
         self.shape_lookup.clear();
         self.col_row_counts.clear();
+        self.col_last_value_id.clear();
+        self.col_dict_state.clear();
         self.path_staged_col.clear();
         self.last_shape_id = None;
         self.estimated_uncompressed_bytes = 0;
@@ -372,6 +690,8 @@ impl DictEncodedBlockBuilder {
         self.col_value_counts.push(0);
         self.col_row_counts.push(0);
         self.col_multi_value_counts.push(Vec::new());
+        self.col_last_value_id.push(EMPTY_BUCKET);
+        self.col_dict_state.push(DICT_SCORE_INIT);
         self.path_staged_col.push(0);
         let path_ranges = &self.path_ranges;
         let path_bytes = &self.path_bytes;
@@ -433,12 +753,17 @@ impl DictEncodedBlockBuilder {
 
         let completed = doc.for_each_stored_path(schema, &mut |doc_path_id, item| {
             let path_id = self.map_doc_path_id(doc, doc_path_id);
+            let path_idx = path_id as usize;
             if array_remaining > 0 {
                 debug_assert!(matches!(item, PathItem::Leaf(_)));
-                self.value_buf.clear();
-                write_v2_path_item(&mut self.value_buf, item);
-                doc_bytes += self.value_buf.len();
-                let value_id = self.value_dict.intern(path_id, &self.value_buf);
+                let (value_id, encoded_len) = self.value_dict.intern_path_item(
+                    path_id,
+                    item,
+                    &mut self.col_last_value_id[path_idx],
+                    &mut self.col_dict_state[path_idx],
+                    &mut self.value_buf,
+                );
+                doc_bytes += encoded_len;
                 self.value_pairs.push((path_id, value_id));
                 array_remaining -= 1;
                 return;
@@ -446,7 +771,7 @@ impl DictEncodedBlockBuilder {
             if let PathItem::Array(len) = item {
                 if len > 0 {
                     let col_idx = self.staged_path_ids.len();
-                    self.path_staged_col[path_id as usize] =
+                    self.path_staged_col[path_idx] =
                         ((self.staged_doc_gen as u64) << 32) | (col_idx as u64);
                     self.staged_path_ids.push(path_id);
                     self.staged_col_counts.push((len as u32, len as u32));
@@ -454,20 +779,24 @@ impl DictEncodedBlockBuilder {
                     return;
                 }
             }
-            self.value_buf.clear();
-            write_v2_path_item(&mut self.value_buf, item);
-            doc_bytes += self.value_buf.len();
-            let value_id = self.value_dict.intern(path_id, &self.value_buf);
+            let (value_id, encoded_len) = self.value_dict.intern_path_item(
+                path_id,
+                item,
+                &mut self.col_last_value_id[path_idx],
+                &mut self.col_dict_state[path_idx],
+                &mut self.value_buf,
+            );
+            doc_bytes += encoded_len;
             self.value_pairs.push((path_id, value_id));
 
-            let packed = self.path_staged_col[path_id as usize];
+            let packed = self.path_staged_col[path_idx];
             if (packed >> 32) as u32 == self.staged_doc_gen {
                 let entry = &mut self.staged_col_counts[(packed as u32) as usize];
                 entry.0 += 1;
                 entry.1 = entry.0;
             } else {
                 let col_idx = self.staged_path_ids.len();
-                self.path_staged_col[path_id as usize] =
+                self.path_staged_col[path_idx] =
                     ((self.staged_doc_gen as u64) << 32) | (col_idx as u64);
                 self.staged_path_ids.push(path_id);
                 self.staged_col_counts.push((1, 0));
@@ -477,6 +806,7 @@ impl DictEncodedBlockBuilder {
         if !completed {
             self.value_pairs.truncate(saved_value_pairs);
             self.value_dict.rollback(saved_dict);
+            self.col_last_value_id.fill(EMPTY_BUCKET);
             return false;
         }
         debug_assert_eq!(array_remaining, 0);
@@ -700,139 +1030,184 @@ impl DictEncodedBlockBuilder {
     }
 }
 
-/// Serializes and compresses an [`UncompressedDictBlock`] into `out`.
-pub(crate) fn compress_dict_block(
-    block: &UncompressedDictBlock,
-    compression_level: Option<i32>,
-    out: &mut Vec<u8>,
-) -> io::Result<()> {
-    out.clear();
+/// Reusable compressor and scratch buffers for serializing [`UncompressedDictBlock`]s.
+pub(crate) struct DictBlockCompressor {
+    blob_compressor: BlobCompressor,
+    meta: Vec<u8>,
+    dict_col_counts: Vec<u32>,
+    dict_col_offsets: Vec<u32>,
+    remap: Vec<u32>,
+    ordered_old_ids: Vec<u32>,
+    grouped_dict: Vec<u8>,
+    col_write_pos: Vec<u32>,
+    column_value_ids: Vec<u32>,
+    all_multi_value_counts: Vec<u32>,
+    lane_buf: Vec<u8>,
+}
 
-    let num_paths = block.path_ranges.len();
-    let num_unique = block.dict_spans.len();
+impl DictBlockCompressor {
+    pub(crate) fn new(compression_level: Option<i32>) -> io::Result<Self> {
+        Ok(Self {
+            blob_compressor: BlobCompressor::new(compression_level)?,
+            meta: Vec::new(),
+            dict_col_counts: Vec::new(),
+            dict_col_offsets: Vec::new(),
+            remap: Vec::new(),
+            ordered_old_ids: Vec::new(),
+            grouped_dict: Vec::new(),
+            col_write_pos: Vec::new(),
+            column_value_ids: Vec::new(),
+            all_multi_value_counts: Vec::new(),
+            lane_buf: Vec::new(),
+        })
+    }
 
-    // 1. Metadata blob: LCP paths, sorted-delta shapes, doc_shape_ids, per-path counts, dict len.
-    let mut meta = Vec::new();
-    VInt(num_paths as u64).serialize(&mut meta).unwrap();
-    let mut prev_path: &[u8] = &[];
-    for range in &block.path_ranges {
-        let path = &block.path_bytes[range.clone()];
-        let lcp_len = prev_path
-            .iter()
-            .zip(path.iter())
-            .take_while(|(a, b)| a == b)
-            .count();
-        VInt(lcp_len as u64).serialize(&mut meta).unwrap();
-        VInt((path.len() - lcp_len) as u64)
-            .serialize(&mut meta)
+    /// Serializes and compresses `block` into `out`, reusing internal scratch buffers and ZSTD
+    /// context across blocks.
+    pub(crate) fn compress(
+        &mut self,
+        block: &UncompressedDictBlock,
+        out: &mut Vec<u8>,
+    ) -> io::Result<()> {
+        out.clear();
+
+        let num_paths = block.path_ranges.len();
+        let num_unique = block.dict_spans.len();
+
+        // 1. Metadata blob: LCP paths, sorted-delta shapes, doc_shape_ids, per-path counts, dict
+        //    len.
+        self.meta.clear();
+        VInt(num_paths as u64).serialize(&mut self.meta).unwrap();
+        let mut prev_path: &[u8] = &[];
+        for range in &block.path_ranges {
+            let path = &block.path_bytes[range.clone()];
+            let lcp_len = prev_path
+                .iter()
+                .zip(path.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            VInt(lcp_len as u64).serialize(&mut self.meta).unwrap();
+            VInt((path.len() - lcp_len) as u64)
+                .serialize(&mut self.meta)
+                .unwrap();
+            self.meta.extend_from_slice(&path[lcp_len..]);
+            prev_path = path;
+        }
+
+        VInt(block.shapes.len() as u64)
+            .serialize(&mut self.meta)
             .unwrap();
-        meta.extend_from_slice(&path[lcp_len..]);
-        prev_path = path;
-    }
-
-    VInt(block.shapes.len() as u64)
-        .serialize(&mut meta)
-        .unwrap();
-    for shape in &block.shapes {
-        VInt(shape.len() as u64).serialize(&mut meta).unwrap();
-        let mut prev_path_id = 0u32;
-        for &path_id in shape {
-            let encoded = zigzag_encode(path_id.wrapping_sub(prev_path_id) as i32);
-            VInt(encoded as u64).serialize(&mut meta).unwrap();
-            prev_path_id = path_id;
+        for shape in &block.shapes {
+            VInt(shape.len() as u64).serialize(&mut self.meta).unwrap();
+            let mut prev_path_id = 0u32;
+            for &path_id in shape {
+                let encoded = zigzag_encode(path_id.wrapping_sub(prev_path_id) as i32);
+                VInt(encoded as u64).serialize(&mut self.meta).unwrap();
+                prev_path_id = path_id;
+            }
         }
-    }
 
-    VInt(block.doc_shape_ids.len() as u64)
-        .serialize(&mut meta)
-        .unwrap();
-    for &shape_id in &block.doc_shape_ids {
-        VInt(shape_id as u64).serialize(&mut meta).unwrap();
-    }
-
-    let mut total_values = 0usize;
-    let mut total_mv = 0usize;
-    for path_idx in 0..num_paths {
-        let mv_len = block.col_multi_value_counts[path_idx].len();
-        let has_mv = mv_len > 0;
-        meta.push(has_mv as u8);
-        let value_count = block.col_value_counts[path_idx];
-        VInt(value_count as u64).serialize(&mut meta).unwrap();
-        if has_mv {
-            VInt(mv_len as u64).serialize(&mut meta).unwrap();
-            total_mv += mv_len;
+        VInt(block.doc_shape_ids.len() as u64)
+            .serialize(&mut self.meta)
+            .unwrap();
+        for &shape_id in &block.doc_shape_ids {
+            VInt(shape_id as u64).serialize(&mut self.meta).unwrap();
         }
-        total_values += value_count as usize;
-    }
-    VInt(num_unique as u64).serialize(&mut meta).unwrap();
 
-    // 2. Group dictionary values by first_path_id via counting sort.
-    let mut dict_col_counts = vec![0u32; num_paths];
-    for span in &block.dict_spans {
-        dict_col_counts[span.first_path_id as usize] += 1;
-    }
-    let mut dict_col_offsets = Vec::with_capacity(num_paths);
-    let mut run = 0u32;
-    for &count in &dict_col_counts {
-        dict_col_offsets.push(run);
-        run += count;
-    }
-
-    let mut remap = vec![0u32; num_unique];
-    let mut ordered_old_ids = vec![0u32; num_unique];
-    for (old_id, span) in block.dict_spans.iter().enumerate() {
-        let pos = &mut dict_col_offsets[span.first_path_id as usize];
-        let new_id = *pos;
-        *pos += 1;
-        remap[old_id] = new_id;
-        ordered_old_ids[new_id as usize] = old_id as u32;
-    }
-
-    let mut grouped_dict = Vec::with_capacity(block.dict_bytes.len());
-    for &old_id in &ordered_old_ids {
-        let span = block.dict_spans[old_id as usize];
-        grouped_dict.extend_from_slice(&block.dict_bytes[span.start as usize..span.end as usize]);
-    }
-
-    // 3. Transpose value_pairs into column-major order while applying dictionary remap.
-    let mut col_write_pos = Vec::with_capacity(num_paths);
-    let mut value_offset = 0u32;
-    for &count in &block.col_value_counts {
-        col_write_pos.push(value_offset);
-        value_offset += count;
-    }
-    let mut column_value_ids = vec![0u32; total_values];
-    for &(path_id, old_value_id) in &block.value_pairs {
-        let pos = &mut col_write_pos[path_id as usize];
-        column_value_ids[*pos as usize] = remap[old_value_id as usize];
-        *pos += 1;
-    }
-
-    // Continuous zigzag-delta across all column value IDs.
-    let mut prev_id = 0u32;
-    for id in &mut column_value_ids {
-        let curr = *id;
-        *id = zigzag_encode(curr.wrapping_sub(prev_id) as i32);
-        prev_id = curr;
-    }
-
-    // 4. Concatenate multi-value counts for columns that contain multi-values.
-    let mut all_multi_value_counts = Vec::with_capacity(total_mv);
-    for counts in &block.col_multi_value_counts {
-        if !counts.is_empty() {
-            all_multi_value_counts.extend_from_slice(counts);
+        let mut total_values = 0usize;
+        let mut total_mv = 0usize;
+        for path_idx in 0..num_paths {
+            let mv_len = block.col_multi_value_counts[path_idx].len();
+            let has_mv = mv_len > 0;
+            self.meta.push(has_mv as u8);
+            let value_count = block.col_value_counts[path_idx];
+            VInt(value_count as u64).serialize(&mut self.meta).unwrap();
+            if has_mv {
+                VInt(mv_len as u64).serialize(&mut self.meta).unwrap();
+                total_mv += mv_len;
+            }
+            total_values += value_count as usize;
         }
+        VInt(num_unique as u64).serialize(&mut self.meta).unwrap();
+
+        // 2. Group dictionary values by first_path_id via counting sort.
+        self.dict_col_counts.clear();
+        self.dict_col_counts.resize(num_paths, 0);
+        for span in &block.dict_spans {
+            self.dict_col_counts[span.first_path_id as usize] += 1;
+        }
+        self.dict_col_offsets.clear();
+        self.dict_col_offsets.reserve(num_paths);
+        let mut run = 0u32;
+        for &count in &self.dict_col_counts {
+            self.dict_col_offsets.push(run);
+            run += count;
+        }
+
+        self.remap.resize(num_unique, 0);
+        self.ordered_old_ids.resize(num_unique, 0);
+        for (old_id, span) in block.dict_spans.iter().enumerate() {
+            let pos = &mut self.dict_col_offsets[span.first_path_id as usize];
+            let new_id = *pos;
+            *pos += 1;
+            self.remap[old_id] = new_id;
+            self.ordered_old_ids[new_id as usize] = old_id as u32;
+        }
+
+        self.grouped_dict.clear();
+        self.grouped_dict.reserve(block.dict_bytes.len());
+        for &old_id in &self.ordered_old_ids {
+            let span = block.dict_spans[old_id as usize];
+            self.grouped_dict
+                .extend_from_slice(&block.dict_bytes[span.start as usize..span.end as usize]);
+        }
+
+        // 3. Transpose value_pairs into column-major order while applying dictionary remap.
+        self.col_write_pos.clear();
+        self.col_write_pos.reserve(num_paths);
+        let mut value_offset = 0u32;
+        for &count in &block.col_value_counts {
+            self.col_write_pos.push(value_offset);
+            value_offset += count;
+        }
+        self.column_value_ids.resize(total_values, 0);
+        for &(path_id, old_value_id) in &block.value_pairs {
+            let pos = &mut self.col_write_pos[path_id as usize];
+            self.column_value_ids[*pos as usize] = self.remap[old_value_id as usize];
+            *pos += 1;
+        }
+
+        // Continuous zigzag-delta across all column value IDs.
+        let mut prev_id = 0u32;
+        for id in &mut self.column_value_ids {
+            let curr = *id;
+            *id = zigzag_encode(curr.wrapping_sub(prev_id) as i32);
+            prev_id = curr;
+        }
+
+        // 4. Concatenate multi-value counts for columns that contain multi-values.
+        self.all_multi_value_counts.clear();
+        self.all_multi_value_counts.reserve(total_mv);
+        for counts in &block.col_multi_value_counts {
+            if !counts.is_empty() {
+                self.all_multi_value_counts.extend_from_slice(counts);
+            }
+        }
+
+        // 5. Write compressed sections: meta, grouped dict, value_ids lanes, multi_value_counts
+        //    lanes.
+        self.blob_compressor.write_blob(&self.meta, out)?;
+        self.blob_compressor.write_blob(&self.grouped_dict, out)?;
+        self.blob_compressor
+            .write_u32_lanes(&self.column_value_ids, &mut self.lane_buf, out)?;
+        self.blob_compressor.write_u32_lanes(
+            &self.all_multi_value_counts,
+            &mut self.lane_buf,
+            out,
+        )?;
+
+        Ok(())
     }
-
-    // 5. Write compressed sections: meta, grouped dict, value_ids lanes, multi_value_counts lanes.
-    let mut compressor = BlobCompressor::new(compression_level)?;
-    let mut lane_buf = Vec::new();
-    compressor.write_blob(&meta, out)?;
-    compressor.write_blob(&grouped_dict, out)?;
-    compressor.write_u32_lanes(&column_value_ids, &mut lane_buf, out)?;
-    compressor.write_u32_lanes(&all_multi_value_counts, &mut lane_buf, out)?;
-
-    Ok(())
 }
 
 #[inline]
@@ -898,21 +1273,5 @@ fn write_v2_value<'a, V: Value<'a>>(out: &mut Vec<u8>, value: ReferenceValue<'a,
         other => BinaryValueSerializer::new(out)
             .serialize_value(other)
             .unwrap(),
-    }
-}
-
-#[inline]
-fn write_v2_path_item(out: &mut Vec<u8>, item: PathItem<'_>) {
-    match item {
-        PathItem::Leaf(leaf) => write_v2_leaf(out, leaf),
-        PathItem::EmptyObject => {
-            out.push(type_codes::OBJECT_CODE);
-            out.push(0x80);
-        }
-        PathItem::Array(0) => {
-            out.push(type_codes::ARRAY_CODE);
-            out.push(0x80);
-        }
-        PathItem::Array(_) => unreachable!("non-empty arrays store leaf items"),
     }
 }
