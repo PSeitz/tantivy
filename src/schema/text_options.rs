@@ -81,7 +81,9 @@ pub(super) mod fast_field_text_options_serde {
     }
 
     pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<FastFieldTextOptions>, D::Error>
-    where D: Deserializer<'de> {
+    where
+        D: Deserializer<'de>,
+    {
         let wire_format = WireFormat::deserialize(deserializer)?;
         match wire_format {
             WireFormat::IsEnabled(false) => Ok(None),
@@ -187,6 +189,39 @@ impl TextOptions {
     }
 }
 
+/// Limits controlling which trigrams are stored in the SSTable trigram block index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SSTableTrigramIndexOptions {
+    /// Target byte limit for the stored trigram chunks.
+    ///
+    /// At least one trigram is stored whenever any trigram is eligible.
+    pub max_bytes: usize,
+    /// Maximum percentage of SSTable blocks a stored trigram may appear in (`0..=100`).
+    ///
+    /// Trigrams appearing in too many blocks skip too few blocks to be worth storing.
+    pub max_occurrence_percent: u8,
+}
+
+impl Default for SSTableTrigramIndexOptions {
+    fn default() -> Self {
+        Self {
+            max_bytes: 400_000,
+            max_occurrence_percent: 10,
+        }
+    }
+}
+
+#[cfg(feature = "quickwit")]
+impl From<SSTableTrigramIndexOptions> for sstable::SSTableTrigramIndexOptions {
+    fn from(options: SSTableTrigramIndexOptions) -> Self {
+        Self {
+            max_bytes: options.max_bytes,
+            max_occurrence_percent: options.max_occurrence_percent,
+        }
+    }
+}
+
 /// Configuration defining indexing for a text field.
 ///
 /// It defines
@@ -204,6 +239,8 @@ pub struct TextFieldIndexing {
     fieldnorms: bool,
     #[serde(default = "default_tokenizer")]
     tokenizer: Cow<'static, str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sstable_trigram_index: Option<SSTableTrigramIndexOptions>,
 }
 
 fn default_tokenizer() -> Cow<'static, str> {
@@ -220,6 +257,7 @@ impl Default for TextFieldIndexing {
             tokenizer: default_tokenizer(),
             record: IndexRecordOption::default(),
             fieldnorms: default_fieldnorms(),
+            sstable_trigram_index: None,
         }
     }
 }
@@ -264,6 +302,21 @@ impl TextFieldIndexing {
     pub fn index_option(&self) -> IndexRecordOption {
         self.record
     }
+
+    /// Enables the SSTable trigram block index for this field.
+    #[must_use]
+    pub fn set_sstable_trigram_index(
+        mut self,
+        options: SSTableTrigramIndexOptions,
+    ) -> TextFieldIndexing {
+        self.sstable_trigram_index = Some(options);
+        self
+    }
+
+    /// Returns the SSTable trigram block index options for this field, if enabled.
+    pub fn sstable_trigram_index(&self) -> Option<SSTableTrigramIndexOptions> {
+        self.sstable_trigram_index
+    }
 }
 
 /// The field will be untokenized and indexed.
@@ -272,6 +325,7 @@ pub const STRING: TextOptions = TextOptions {
         tokenizer: Cow::Borrowed(RAW_TOKENIZER_NAME),
         fieldnorms: true,
         record: IndexRecordOption::Basic,
+        sstable_trigram_index: None,
     }),
     stored: false,
     fast: None,
@@ -284,6 +338,7 @@ pub const TEXT: TextOptions = TextOptions {
         tokenizer: Cow::Borrowed(DEFAULT_TOKENIZER_NAME),
         fieldnorms: true,
         record: IndexRecordOption::WithFreqsAndPositions,
+        sstable_trigram_index: None,
     }),
     stored: false,
     coerce: false,
@@ -495,5 +550,41 @@ mod tests {
         assert_eq!(options.fast, fast_flag_options.fast);
         let serialized = serde_json::to_value(&options).unwrap();
         assert_eq!(serialized["fast"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn serde_sstable_trigram_index_options() {
+        let default_text =
+            TextOptions::default().set_indexing_options(TextFieldIndexing::default());
+        let serialized = serde_json::to_value(&default_text).unwrap();
+        assert!(serialized["indexing"]
+            .get("sstable_trigram_index")
+            .is_none());
+
+        let with_trigrams = TextOptions::default().set_indexing_options(
+            TextFieldIndexing::default().set_sstable_trigram_index(SSTableTrigramIndexOptions {
+                max_bytes: 128_000,
+                max_occurrence_percent: 20,
+            }),
+        );
+        let serialized = serde_json::to_value(&with_trigrams).unwrap();
+        assert_eq!(
+            serialized["indexing"]["sstable_trigram_index"],
+            serde_json::json!({ "max_bytes": 128_000, "max_occurrence_percent": 20 })
+        );
+        let deserialized: TextOptions = serde_json::from_value(serialized).unwrap();
+        assert_eq!(deserialized, with_trigrams);
+
+        let partial: TextOptions = serde_json::from_value(serde_json::json!({
+            "indexing": { "sstable_trigram_index": {} }
+        }))
+        .unwrap();
+        assert_eq!(
+            partial
+                .get_indexing_options()
+                .unwrap()
+                .sstable_trigram_index(),
+            Some(SSTableTrigramIndexOptions::default())
+        );
     }
 }

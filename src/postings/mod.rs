@@ -19,6 +19,7 @@ mod segment_postings;
 pub mod serializer;
 mod skip;
 mod term_info;
+mod trigram_counter;
 
 pub(crate) use loaded_postings::LoadedPostings;
 pub(crate) use merger::{next_mapped_doc, PostingsMerger};
