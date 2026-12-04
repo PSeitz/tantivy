@@ -25,7 +25,7 @@ where
     lower: Bound<Vec<u8>>,
     upper: Bound<Vec<u8>>,
     limit: Option<u64>,
-    required_substring: Option<Vec<u8>>,
+    required_substrings: Vec<Vec<u8>>,
     _key_tracking: PhantomData<K>,
 }
 
@@ -82,7 +82,7 @@ where
             lower: Bound::Unbounded,
             upper: Bound::Unbounded,
             limit: None,
-            required_substring: None,
+            required_substrings: Vec::new(),
             _key_tracking: PhantomData,
         }
     }
@@ -95,7 +95,7 @@ where
             lower: self.lower,
             upper: self.upper,
             limit: self.limit,
-            required_substring: self.required_substring,
+            required_substrings: self.required_substrings,
             _key_tracking: PhantomData,
         }
     }
@@ -145,10 +145,11 @@ where
     /// Restricts scanned SSTable blocks using the trigram block index for queries where
     /// every matching key contains `substring`.
     ///
+    /// Multiple calls intersect all stored trigrams across the supplied substrings.
     /// Scans the full automaton or range match set when the dictionary has no trigram index
-    /// or stores none of `substring`'s trigrams.
+    /// or stores none of the substrings' trigrams.
     pub fn filter_blocks_by_substring<T: AsRef<[u8]>>(mut self, substring: T) -> Self {
-        self.required_substring = Some(substring.as_ref().to_vec());
+        self.required_substrings.push(substring.as_ref().to_vec());
         self
     }
 
@@ -161,7 +162,7 @@ where
             key_range,
             self.limit,
             &self.automaton,
-            self.required_substring.as_deref(),
+            &self.required_substrings,
         )
     }
 
@@ -178,7 +179,7 @@ where
                 key_range,
                 self.limit,
                 &self.automaton,
-                self.required_substring.as_deref(),
+                &self.required_substrings,
                 merge_holes_under_bytes,
             )
             .await

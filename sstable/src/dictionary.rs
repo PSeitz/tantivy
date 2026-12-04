@@ -103,21 +103,40 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
         Ok(TSSTable::reader(data))
     }
 
+    fn trigram_index_slice_for(
+        &self,
+        required_substrings: &[impl AsRef<[u8]>],
+    ) -> Option<&FileSlice> {
+        self.trigram_index_slice
+            .as_ref()
+            .filter(|_| trigram_index::contains_trigram(required_substrings))
+    }
+
+    /// Asynchronously reads the trigram block index and returns the sorted SSTable block IDs
+    /// containing every stored trigram across `required_substrings`, or `None` when no stored
+    /// trigram applies.
+    pub async fn trigram_candidate_block_ids_async(
+        &self,
+        required_substrings: &[impl AsRef<[u8]>],
+    ) -> io::Result<Option<Vec<u32>>> {
+        let Some(slice) = self.trigram_index_slice_for(required_substrings) else {
+            return Ok(None);
+        };
+        let bytes = slice.read_bytes_async().await?;
+        TrigramBlockIndex::open(&bytes)?.candidate_block_ids(required_substrings)
+    }
+
     pub(crate) async fn sstable_delta_reader_for_key_range_async(
         &self,
         key_range: impl RangeBounds<[u8]>,
         limit: Option<u64>,
         automaton: &impl Automaton,
-        required_substring: Option<&[u8]>,
+        required_substrings: &[impl AsRef<[u8]>],
         merge_holes_under_bytes: usize,
     ) -> io::Result<DeltaReader<TSSTable::ValueReader>> {
-        let candidate_block_ids = match (&self.trigram_index_slice, required_substring) {
-            (Some(slice), Some(substring)) if trigram_index::contains_trigram(substring) => {
-                let bytes = slice.read_bytes_async().await?;
-                TrigramBlockIndex::open(&bytes)?.candidate_block_ids(substring)?
-            }
-            _ => None,
-        };
+        let candidate_block_ids = self
+            .trigram_candidate_block_ids_async(required_substrings)
+            .await?;
         if candidate_block_ids.as_deref() == Some(&[]) {
             return Ok(DeltaReader::empty());
         }
@@ -155,14 +174,14 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
         key_range: impl RangeBounds<[u8]>,
         limit: Option<u64>,
         automaton: &impl Automaton,
-        required_substring: Option<&[u8]>,
+        required_substrings: &[impl AsRef<[u8]>],
     ) -> io::Result<DeltaReader<TSSTable::ValueReader>> {
-        let candidate_block_ids = match (&self.trigram_index_slice, required_substring) {
-            (Some(slice), Some(substring)) if trigram_index::contains_trigram(substring) => {
+        let candidate_block_ids = match self.trigram_index_slice_for(required_substrings) {
+            Some(slice) => {
                 let bytes = slice.read_bytes()?;
-                TrigramBlockIndex::open(&bytes)?.candidate_block_ids(substring)?
+                TrigramBlockIndex::open(&bytes)?.candidate_block_ids(required_substrings)?
             }
-            _ => None,
+            None => None,
         };
         if candidate_block_ids.as_deref() == Some(&[]) {
             return Ok(DeltaReader::empty());
