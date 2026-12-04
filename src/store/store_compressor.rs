@@ -5,7 +5,7 @@ use std::{io, thread};
 
 use common::{BinarySerializable, CountingWriter, TerminatingWrite};
 
-use super::dict_encoded::{compress_dict_block, UncompressedDictBlock};
+use super::dict_encoded::{DictBlockCompressor, UncompressedDictBlock};
 use super::DocStoreVersion;
 use crate::directory::WritePtr;
 use crate::store::footer::DocStoreFooter;
@@ -104,6 +104,7 @@ struct BlockCompressorImpl {
     first_doc_in_block: DocId,
     offset_index_writer: SkipIndexBuilder,
     intermediary_buffer: Vec<u8>,
+    dict_compressor: Option<Box<DictBlockCompressor>>,
     writer: CountingWriter<WritePtr>,
 }
 
@@ -115,6 +116,7 @@ impl BlockCompressorImpl {
             first_doc_in_block: 0,
             offset_index_writer: SkipIndexBuilder::new(),
             intermediary_buffer: Vec::new(),
+            dict_compressor: None,
             writer: CountingWriter::wrap(writer),
         }
     }
@@ -148,11 +150,14 @@ impl BlockCompressorImpl {
         let num_docs = block.num_docs();
         assert!(num_docs > 0);
         self.intermediary_buffer.clear();
-        compress_dict_block(
-            block,
-            self.zstd_compression_level(),
-            &mut self.intermediary_buffer,
-        )?;
+        let compression_level = self.zstd_compression_level();
+        let dict_compressor = match self.dict_compressor.as_mut() {
+            Some(c) => c,
+            None => self
+                .dict_compressor
+                .insert(Box::new(DictBlockCompressor::new(compression_level)?)),
+        };
+        dict_compressor.compress(block, &mut self.intermediary_buffer)?;
 
         let start_offset = self.writer.written_bytes() as usize;
         self.writer.write_all(&self.intermediary_buffer)?;

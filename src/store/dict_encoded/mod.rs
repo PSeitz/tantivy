@@ -18,7 +18,7 @@ use common::{BinarySerializable, VInt};
 
 pub(crate) use self::reader::{decode_dict_block, DecodedDictBlock};
 pub(crate) use self::writer::{
-    compress_dict_block, DictEncodedBlockBuilder, UncompressedDictBlock,
+    DictBlockCompressor, DictEncodedBlockBuilder, UncompressedDictBlock,
 };
 
 const BLOB_UNCOMPRESSED: u8 = 0;
