@@ -157,82 +157,156 @@ impl BitUnpacker {
         );
         let start_idx = start_idx as usize;
 
-        // Fall back for ranges overlapping the end, where an eight-byte load would be partial.
-        let last_bit_addr: u64 =
-            (start_idx as u64 + output.len() as u64 - 1) * self.num_bits as u64;
-        // The optimization happening below requires reading full 8 bytes word.
-        // We check that data is long enough to allow for the last read, and if not, fall back for
-        // the following safe implementation
-        if (last_bit_addr >> 3) + 8 > data.len() as u64 {
-            for (offset, out) in output.iter_mut().enumerate() {
-                *out = self.get((start_idx + offset) as u32, data);
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        {
+            if has_avx2() {
+                // SAFETY: AVX2 availability verified above.
+                unsafe {
+                    self.get_range_avx2(start_idx, data, output);
+                }
+                return;
             }
-            return;
         }
+        self.get_range_dispatch(start_idx, data, output);
+    }
 
-        let output_len = output.len();
-        /// # Safety
-        /// Eight bytes starting at `bit_addr >> 3` must fit in `data`.
-        #[inline(always)]
-        unsafe fn load(data: &[u8], bit_addr: usize) -> u64 {
-            // SAFETY: the caller guarantees that this load fits in `data`.
-            let packed = unsafe {
-                data.as_ptr()
-                    .add(bit_addr >> 3)
-                    .cast::<u64>()
-                    .read_unaligned()
-            };
-            u64::from_le(packed) >> (bit_addr & 7)
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn get_range_avx2(&self, start_idx: usize, data: &[u8], output: &mut [u64]) {
+        self.get_range_dispatch_all(start_idx, data, output);
+    }
+
+    /// Dispatches byte-aligned and small widths inline (constant-folded in
+    /// `BitpackedReader<const NUM_BITS>`), and routes wider bit widths through a
+    /// non-inlined helper to avoid code bloat in dynamic callers.
+    #[inline(always)]
+    fn get_range_dispatch(&self, start_idx: usize, data: &[u8], output: &mut [u64]) {
+        match self.num_bits {
+            8 => unpack_bytes::<1>(start_idx, data, output),
+            16 => unpack_bytes::<2>(start_idx, data, output),
+            32 => unpack_bytes::<4>(start_idx, data, output),
+            64 => unpack_bytes::<8>(start_idx, data, output),
+            1..=7 => self.unpack_1_7(start_idx, data, output),
+            9..=14 => self.unpack_9_14(start_idx, data, output),
+            _ => self.get_range_wide(start_idx, data, output),
         }
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    #[inline(always)]
+    fn get_range_dispatch_all(&self, start_idx: usize, data: &[u8], output: &mut [u64]) {
+        macro_rules! dispatch_const {
+            ($($bw:literal),+) => {
+                match self.num_bits {
+                    8 => unpack_bytes::<1>(start_idx, data, output),
+                    16 => unpack_bytes::<2>(start_idx, data, output),
+                    32 => unpack_bytes::<4>(start_idx, data, output),
+                    64 => unpack_bytes::<8>(start_idx, data, output),
+                    $($bw => unpack_const_width::<$bw>(start_idx, data, output),)+
+                    _ => self.unpack_scalar(start_idx, data, output),
+                }
+            };
+        }
+        dispatch_const!(
+            1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
+            27, 28, 29, 30, 31, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49,
+            50, 51, 52, 53, 54, 55, 56
+        );
+    }
+
+    #[inline(never)]
+    fn get_range_wide(&self, start_idx: usize, data: &[u8], output: &mut [u64]) {
+        macro_rules! dispatch_wide {
+            ($($bw:literal),+) => {
+                match self.num_bits {
+                    $($bw => unpack_wide_const::<$bw>(start_idx, data, output),)+
+                    _ => self.unpack_scalar(start_idx, data, output),
+                }
+            };
+        }
+        dispatch_wide!(
+            15, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 33, 34, 35, 36, 37, 38,
+            39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56
+        );
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unpack_scalar(&self, start_idx: usize, data: &[u8], output: &mut [u64]) {
+        for (offset, out) in output.iter_mut().enumerate() {
+            *out = self.get((start_idx + offset) as u32, data);
+        }
+    }
+
+    #[inline(always)]
+    fn unpack_1_7(&self, start_idx: usize, data: &[u8], output: &mut [u64]) {
+        let safe_len = safe_load_len(start_idx, self.num_bits, data.len(), output.len());
+        let (fast_out, tail) = output.split_at_mut(safe_len);
         let mut bit_addr = start_idx * self.num_bits;
-        // Tantivy's `COLLECT_BLOCK_BUFFER_LEN` is 64, so optimize its common full-block case by
-        // decoding eight 1-8 bit values per load. Keep this literal in sync with that constant.
-        if output_len == 64 && self.num_bits <= 8 {
-            const VALUES_PER_CHUNK: usize = 8;
-            let (chunks, remainder) = output.as_chunks_mut::<VALUES_PER_CHUNK>();
-            debug_assert!(remainder.is_empty());
+        let (chunks, remainder) = fast_out.as_chunks_mut::<8>();
+        // On x86_64 AVX2, hoisting the zero bit-offset lets LLVM emit direct memory
+        // `vpbroadcastq` + `vpsrlvq`. On aarch64, keeping `load` in a GPR emits scalar
+        // `ubfx` + `stp x`, avoiding a 128-bit NEON store-to-64-bit-load forwarding stall
+        // on 64-element aggregation buffers.
+        #[cfg(target_arch = "x86_64")]
+        if bit_addr & 7 == 0 {
             for chunk in chunks {
-                // SAFETY: the range-end check above guarantees that this load fits in `data`.
-                let packed: u64 = unsafe { load(data, bit_addr) };
+                // SAFETY: `safe_load_len` guarantees 8 bytes fit in `data`.
+                let packed = unsafe { load_u64_le(data, bit_addr >> 3) };
                 for (i, out) in chunk.iter_mut().enumerate() {
                     *out = (packed >> (i * self.num_bits)) & self.mask;
                 }
-                bit_addr += VALUES_PER_CHUNK * self.num_bits;
+                bit_addr += 8 * self.num_bits;
+            }
+            for out in remainder {
+                // SAFETY: `safe_load_len` guarantees 8 bytes fit in `data`.
+                *out = unsafe { load_shifted(data, bit_addr) } & self.mask;
+                bit_addr += self.num_bits;
+            }
+            if !tail.is_empty() {
+                self.unpack_scalar(start_idx + safe_len, data, tail);
             }
             return;
         }
-        const VALUES_PER_CHUNK: usize = 4;
-        let (chunks, remainder) = output.as_chunks_mut::<VALUES_PER_CHUNK>();
         for chunk in chunks {
-            // Four values plus at most seven leading bits fit in one load.
-            // At 16 bits, values are byte-aligned, so there are no leading bits.
-            if self.num_bits <= 14 || self.num_bits == 16 {
-                // SAFETY: the range-end check above guarantees that this load fits in `data`.
-                let packed = unsafe { load(data, bit_addr) };
-                for (i, out) in chunk.iter_mut().enumerate() {
-                    *out = (packed >> (i * self.num_bits)) & self.mask;
-                }
-            } else if self.num_bits <= 28 || self.num_bits == 32 {
-                // Two values plus at most seven leading bits fit in one load.
-                // At 32 bits, values are byte-aligned, so there are no leading bits.
-                for (pair_idx, pair) in chunk.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-                    // SAFETY: the range-end check above guarantees that this load fits in `data`.
-                    let packed = unsafe { load(data, bit_addr + pair_idx * 2 * self.num_bits) };
-                    pair[0] = packed & self.mask;
-                    pair[1] = (packed >> self.num_bits) & self.mask;
-                }
-            } else {
-                for (i, out) in chunk.iter_mut().enumerate() {
-                    // SAFETY: the range-end check above guarantees that this load fits in `data`.
-                    *out = unsafe { load(data, bit_addr + i * self.num_bits) } & self.mask;
-                }
+            // SAFETY: `safe_load_len` guarantees 8 bytes fit in `data`.
+            let packed = unsafe { load_shifted(data, bit_addr) };
+            for (i, out) in chunk.iter_mut().enumerate() {
+                *out = (packed >> (i * self.num_bits)) & self.mask;
             }
-            bit_addr += VALUES_PER_CHUNK * self.num_bits;
+            bit_addr += 8 * self.num_bits;
         }
         for out in remainder {
-            // SAFETY: the range-end check above guarantees that this load fits in `data`.
-            *out = unsafe { load(data, bit_addr) } & self.mask;
+            // SAFETY: `safe_load_len` guarantees 8 bytes fit in `data`.
+            *out = unsafe { load_shifted(data, bit_addr) } & self.mask;
             bit_addr += self.num_bits;
+        }
+        if !tail.is_empty() {
+            self.unpack_scalar(start_idx + safe_len, data, tail);
+        }
+    }
+
+    #[inline(always)]
+    fn unpack_9_14(&self, start_idx: usize, data: &[u8], output: &mut [u64]) {
+        let safe_len = safe_load_len(start_idx, self.num_bits, data.len(), output.len());
+        let (fast_out, tail) = output.split_at_mut(safe_len);
+        let mut bit_addr = start_idx * self.num_bits;
+        let (chunks, remainder) = fast_out.as_chunks_mut::<4>();
+        for chunk in chunks {
+            // SAFETY: `safe_load_len` guarantees 8 bytes fit in `data`.
+            let packed = unsafe { load_shifted(data, bit_addr) };
+            for (i, out) in chunk.iter_mut().enumerate() {
+                *out = (packed >> (i * self.num_bits)) & self.mask;
+            }
+            bit_addr += 4 * self.num_bits;
+        }
+        for out in remainder {
+            // SAFETY: `safe_load_len` guarantees 8 bytes fit in `data`.
+            *out = unsafe { load_shifted(data, bit_addr) } & self.mask;
+            bit_addr += self.num_bits;
+        }
+        if !tail.is_empty() {
+            self.unpack_scalar(start_idx + safe_len, data, tail);
         }
     }
 
@@ -368,6 +442,170 @@ impl BitUnpacker {
         positions.resize(id_range.len(), 0u32);
         self.get_batch_u32s(id_range.start, data, positions);
         crate::filter_vec::filter_vec_in_place(value_range, id_range.start, positions)
+    }
+}
+
+/// Number of leading elements in `output` whose 8-byte unaligned load at
+/// `(bit_addr >> 3)` stays within `data`.
+#[inline(always)]
+fn safe_load_len(start_idx: usize, num_bits: usize, data_len: usize, output_len: usize) -> usize {
+    let last_bit_addr = (start_idx as u64 + output_len as u64 - 1) * num_bits as u64;
+    if (last_bit_addr >> 3) + 8 <= data_len as u64 {
+        return output_len;
+    }
+    safe_load_len_slow(start_idx, num_bits, data_len, output_len)
+}
+
+#[cold]
+#[inline(never)]
+fn safe_load_len_slow(
+    start_idx: usize,
+    num_bits: usize,
+    data_len: usize,
+    output_len: usize,
+) -> usize {
+    if data_len < 8 {
+        return 0;
+    }
+    let max_bit = ((data_len - 8) as u64) * 8 + 7;
+    let first_bit = start_idx as u64 * num_bits as u64;
+    if first_bit > max_bit {
+        return 0;
+    }
+    (((max_bit - first_bit) / num_bits as u64) as usize + 1).min(output_len)
+}
+
+/// # Safety
+/// Eight bytes starting at `byte_off` must fit in `data`.
+#[inline(always)]
+unsafe fn load_u64_le(data: &[u8], byte_off: usize) -> u64 {
+    // SAFETY: caller guarantees 8 bytes at `byte_off` fit in `data`.
+    u64::from_le(unsafe { data.as_ptr().add(byte_off).cast::<u64>().read_unaligned() })
+}
+
+/// # Safety
+/// Eight bytes starting at `bit_addr >> 3` must fit in `data`.
+#[inline(always)]
+unsafe fn load_shifted(data: &[u8], bit_addr: usize) -> u64 {
+    // SAFETY: caller guarantees 8 bytes at `bit_addr >> 3` fit in `data`.
+    unsafe { load_u64_le(data, bit_addr >> 3) >> (bit_addr & 7) }
+}
+
+#[inline(always)]
+fn unpack_bytes<const BYTES: usize>(start_idx: usize, data: &[u8], output: &mut [u64]) {
+    let src = &data[start_idx * BYTES..(start_idx + output.len()) * BYTES];
+    match BYTES {
+        1 => {
+            for (dst, &b) in output.iter_mut().zip(src) {
+                *dst = u64::from(b);
+            }
+        }
+        2 => {
+            let (chunks, _) = src.as_chunks::<2>();
+            for (dst, &c) in output.iter_mut().zip(chunks) {
+                *dst = u64::from(u16::from_le_bytes(c));
+            }
+        }
+        4 => {
+            let (chunks, _) = src.as_chunks::<4>();
+            for (dst, &c) in output.iter_mut().zip(chunks) {
+                *dst = u64::from(u32::from_le_bytes(c));
+            }
+        }
+        8 => {
+            let (chunks, _) = src.as_chunks::<8>();
+            for (dst, &c) in output.iter_mut().zip(chunks) {
+                *dst = u64::from_le_bytes(c);
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[inline(always)]
+fn unpack_const_width<const BW: usize>(start_idx: usize, data: &[u8], output: &mut [u64]) {
+    let unpacker = BitUnpacker::new(BW as u8);
+    if BW <= 7 {
+        unpacker.unpack_1_7(start_idx, data, output);
+    } else if BW <= 14 {
+        unpacker.unpack_9_14(start_idx, data, output);
+    } else {
+        unpack_wide_const::<BW>(start_idx, data, output);
+    }
+}
+
+/// Minimum `k in 0..8` such that `(start_idx + k) * num_bits` is byte-aligned.
+#[inline(always)]
+fn align_to_byte(num_bits: usize, start_idx: usize) -> usize {
+    let b = (start_idx * num_bits) & 7;
+    if b == 0 {
+        return 0;
+    }
+    let tz = num_bits.trailing_zeros();
+    let step = 1usize << tz;
+    let odd = num_bits >> tz;
+    let inv = odd.wrapping_mul(odd.wrapping_mul(odd));
+    ((8 - b) >> tz).wrapping_mul(inv) & ((8 / step) - 1)
+}
+
+#[inline(always)]
+fn unpack_wide_const<const BW: usize>(start_idx: usize, data: &[u8], output: &mut [u64]) {
+    let unpacker = BitUnpacker::new(BW as u8);
+    let mask = unpacker.mask;
+    let head = align_to_byte(BW, start_idx).min(output.len());
+    if head > 0 {
+        unpacker.unpack_scalar(start_idx, data, &mut output[..head]);
+    }
+    let idx = start_idx + head;
+    let rem = &mut output[head..];
+    if rem.is_empty() {
+        return;
+    }
+    let start_byte = (idx * BW) >> 3;
+    let read_span = ((7 * BW) >> 3) + 8;
+    let avail = data.len().saturating_sub(start_byte);
+    let max_chunks = rem.len() / 8;
+    let safe_chunks = if max_chunks == 0 || avail < read_span {
+        0
+    } else if (max_chunks - 1) * BW + read_span <= avail {
+        max_chunks
+    } else {
+        (avail - read_span) / BW + 1
+    };
+    let mut off = start_byte;
+    let (chunks, _) = rem[..safe_chunks * 8].as_chunks_mut::<8>();
+    for chunk in chunks {
+        for (i, out) in chunk.iter_mut().enumerate() {
+            let bit = i * BW;
+            let byte = off + (bit >> 3);
+            let shift = (bit & 7) as u32;
+            // SAFETY: `safe_chunks` guarantees `off + ((7 * BW) >> 3) + 8 <= data.len()`.
+            let v = unsafe { load_u64_le(data, byte) };
+            *out = (v >> shift) & mask;
+        }
+        off += BW;
+    }
+    let done = safe_chunks * 8;
+    if done < rem.len() {
+        unpacker.unpack_scalar(idx + done, data, &mut rem[done..]);
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[inline]
+fn has_avx2() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    // 0 = uninitialized, 1 = no, 2 = yes
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let detected = std::arch::is_x86_feature_detected!("avx2");
+            STATE.store(if detected { 2 } else { 1 }, Ordering::Relaxed);
+            detected
+        }
     }
 }
 
@@ -529,6 +767,59 @@ mod test {
                         assert_eq!(*output_byte, expected);
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn test_get_range_all_bit_widths_and_alignments() {
+        for num_bits in (0u8..=56).chain(std::iter::once(64)) {
+            let mask: u64 = if num_bits == 64 {
+                u64::MAX
+            } else {
+                (1u64 << num_bits) - 1
+            };
+            let total = 200usize;
+            let vals: Vec<u64> = (0..total)
+                .map(|i| (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xa5a5_5a5a_f00d_cafe)
+                .map(|v| v & mask)
+                .collect();
+            let mut buffer: Vec<u8> = Vec::new();
+            let mut bitpacker = BitPacker::new();
+            for &val in &vals {
+                bitpacker.write(val, num_bits, &mut buffer).unwrap();
+            }
+            bitpacker.close(&mut buffer).unwrap();
+            let bitunpacker = BitUnpacker::new(num_bits);
+
+            for start in [
+                0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 63, 64, 128, 190, 199,
+            ] {
+                for len in [
+                    0usize, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 32, 63, 64, 65, 128, 131,
+                ] {
+                    if start + len > total {
+                        continue;
+                    }
+                    let mut out = vec![0xdead_beef_u64; len];
+                    bitunpacker.get_range(start as u32, &buffer, &mut out);
+                    assert_eq!(
+                        &out[..],
+                        &vals[start..start + len],
+                        "mismatch for num_bits={num_bits}, start={start}, len={len}"
+                    );
+                }
+            }
+            // Exact end-of-buffer slices (zero trailing padding).
+            for len in [1usize, 4, 7, 8, 16, 32, 64, 65, total] {
+                let start = total - len;
+                let mut out = vec![0xdead_beef_u64; len];
+                bitunpacker.get_range(start as u32, &buffer, &mut out);
+                assert_eq!(
+                    &out[..],
+                    &vals[start..total],
+                    "tail mismatch for num_bits={num_bits}, start={start}, len={len}"
+                );
             }
         }
     }
