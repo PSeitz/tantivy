@@ -37,10 +37,11 @@ pub fn trigram_to_id(trigram: [u8; 3]) -> Option<u16> {
 /// Limits controlling which trigrams are stored in the SSTable trigram block index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SSTableTrigramIndexOptions {
-    /// Target byte limit for the stored trigram chunks.
+    /// Target byte limit for the stored trigram chunks as a percentage of the SSTable size
+    /// (`0..=100`).
     ///
     /// At least one trigram is stored whenever any trigram is eligible.
-    pub max_bytes: usize,
+    pub max_size_percent: u8,
     /// Maximum percentage of SSTable blocks a stored trigram may appear in (`0..=100`).
     ///
     /// Trigrams appearing in too many blocks skip too few blocks to be worth storing.
@@ -50,8 +51,8 @@ pub struct SSTableTrigramIndexOptions {
 impl Default for SSTableTrigramIndexOptions {
     fn default() -> Self {
         Self {
-            max_bytes: 400_000,
-            max_occurrence_percent: 10,
+            max_size_percent: 2,
+            max_occurrence_percent: 50,
         }
     }
 }
@@ -72,6 +73,11 @@ pub(crate) struct TrigramBlockIndexBuilder {
 
 impl TrigramBlockIndexBuilder {
     pub(crate) fn new(options: SSTableTrigramIndexOptions, trigram_counts: Vec<u32>) -> Self {
+        assert!(
+            options.max_size_percent <= 100,
+            "max_size_percent must be in 0..=100, got {}",
+            options.max_size_percent
+        );
         assert!(
             options.max_occurrence_percent <= 100,
             "max_occurrence_percent must be in 0..=100, got {}",
@@ -107,7 +113,7 @@ impl TrigramBlockIndexBuilder {
     ///
     /// When no trigram satisfies `max_occurrence_percent`, `trigram_index_bytes` is empty while
     /// `trigram_counts_bytes` still preserves the counts for merging.
-    pub(crate) fn finish(self) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> {
+    pub(crate) fn finish(self, sstable_num_bytes: u64) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> {
         if self.trigram_counts.iter().all(|&count| count == 0) {
             return Ok(None);
         }
@@ -131,9 +137,10 @@ impl TrigramBlockIndexBuilder {
         }
         eligible.sort_unstable_by_key(|&id| (Reverse(self.trigram_counts[id as usize]), id));
 
-        let chunk_target_bytes = TARGET_CHUNK_BYTES
-            .max(self.options.max_bytes / 128)
-            .min(self.options.max_bytes);
+        let max_bytes =
+            (sstable_num_bytes.saturating_mul(u64::from(self.options.max_size_percent)) / 100)
+                as usize;
+        let chunk_target_bytes = TARGET_CHUNK_BYTES.max(max_bytes / 128).min(max_bytes);
         let mut output = Vec::new();
         let mut chunk_offsets = vec![0u32];
         let mut trigram_to_chunk = vec![NO_CHUNK; NUM_TRIGRAMS];
@@ -158,9 +165,7 @@ impl TrigramBlockIndexBuilder {
                 output.extend_from_slice(&compress_chunk(&current_chunk)?);
                 chunk_offsets.push(output.len() as u32);
                 current_chunk.clear();
-                if output.len() >= self.options.max_bytes
-                    || chunk_offsets.len() - 1 == NO_CHUNK as usize
-                {
+                if output.len() >= max_bytes || chunk_offsets.len() - 1 == NO_CHUNK as usize {
                     break;
                 }
             }
@@ -523,7 +528,7 @@ mod tests {
     #[test]
     fn test_trigram_index_sync_async_bounds_and_without_keys() {
         let bytes = build_test_sstable(Some(SSTableTrigramIndexOptions {
-            max_bytes: 64_000,
+            max_size_percent: 50,
             max_occurrence_percent: 25,
         }));
         let handle = Arc::new(CountingHandle {
@@ -622,11 +627,11 @@ mod tests {
     }
 
     #[test]
-    fn test_trigram_index_max_bytes_multi_chunk_and_v3_fallback() {
-        // Multi-chunk build stops once compressed chunks reach max_bytes.
+    fn test_trigram_index_size_budget_multi_chunk_and_v3_fallback() {
+        // Multi-chunk build stops once compressed chunks reach max_size_percent of the SSTable.
         let mut builder = TrigramBlockIndexBuilder::new(
             SSTableTrigramIndexOptions {
-                max_bytes: 20_000,
+                max_size_percent: 2,
                 max_occurrence_percent: 50,
             },
             vec![1; NUM_TRIGRAMS],
@@ -643,7 +648,10 @@ mod tests {
             }
             builder.finish_block();
         }
-        let (multi_chunk, counts_bytes) = builder.finish().unwrap().expect("trigrams should fit");
+        let (multi_chunk, counts_bytes) = builder
+            .finish(1_000_000)
+            .unwrap()
+            .expect("trigrams should fit");
         let index = TrigramBlockIndex::open(&multi_chunk).unwrap();
         let stored_trigrams = index
             .trigram_to_chunk
@@ -651,7 +659,10 @@ mod tests {
             .filter(|&&chunk_idx| chunk_idx != NO_CHUNK)
             .count();
         assert!(index.chunk_offsets.len() > 2, "expected multiple chunks");
-        assert!(stored_trigrams < 2_000, "should stop near max_bytes");
+        assert!(
+            stored_trigrams < 2_000,
+            "should stop near max_size_percent budget"
+        );
         assert!(index.candidate_block_ids(&[b"aaa"]).unwrap().is_some());
         assert_eq!(
             index.candidate_block_ids(&[b"AAA"]).unwrap(),
@@ -662,9 +673,9 @@ mod tests {
             vec![1; NUM_TRIGRAMS]
         );
 
-        // Tight max_bytes still stores at least 1 trigram.
+        // Zero size budget still stores at least 1 trigram.
         let tiny_budget = build_test_sstable(Some(SSTableTrigramIndexOptions {
-            max_bytes: 0,
+            max_size_percent: 0,
             max_occurrence_percent: 25,
         }));
         let tiny_dict =
@@ -687,7 +698,7 @@ mod tests {
 
         // 0 eligible trigrams omits the trigram index slice while preserving counts for merge.
         let no_eligible_bytes = build_test_sstable(Some(SSTableTrigramIndexOptions {
-            max_bytes: 64_000,
+            max_size_percent: 50,
             max_occurrence_percent: 0,
         }));
         let no_eligible_dict =

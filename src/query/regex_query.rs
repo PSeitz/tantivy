@@ -310,7 +310,7 @@ mod test {
         };
 
         let trigram_opts = SSTableTrigramIndexOptions {
-            max_bytes: 64_000,
+            max_size_percent: 100,
             max_occurrence_percent: 25,
         };
         let mut schema_builder = Schema::builder();

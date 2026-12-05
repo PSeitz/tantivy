@@ -193,10 +193,11 @@ impl TextOptions {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SSTableTrigramIndexOptions {
-    /// Target byte limit for the stored trigram chunks.
+    /// Target byte limit for the stored trigram chunks as a percentage of the SSTable size
+    /// (`0..=100`).
     ///
     /// At least one trigram is stored whenever any trigram is eligible.
-    pub max_bytes: usize,
+    pub max_size_percent: u8,
     /// Maximum percentage of SSTable blocks a stored trigram may appear in (`0..=100`).
     ///
     /// Trigrams appearing in too many blocks skip too few blocks to be worth storing.
@@ -206,8 +207,8 @@ pub struct SSTableTrigramIndexOptions {
 impl Default for SSTableTrigramIndexOptions {
     fn default() -> Self {
         Self {
-            max_bytes: 400_000,
-            max_occurrence_percent: 10,
+            max_size_percent: 2,
+            max_occurrence_percent: 50,
         }
     }
 }
@@ -216,7 +217,7 @@ impl Default for SSTableTrigramIndexOptions {
 impl From<SSTableTrigramIndexOptions> for sstable::SSTableTrigramIndexOptions {
     fn from(options: SSTableTrigramIndexOptions) -> Self {
         Self {
-            max_bytes: options.max_bytes,
+            max_size_percent: options.max_size_percent,
             max_occurrence_percent: options.max_occurrence_percent,
         }
     }
@@ -563,14 +564,14 @@ mod tests {
 
         let with_trigrams = TextOptions::default().set_indexing_options(
             TextFieldIndexing::default().set_sstable_trigram_index(SSTableTrigramIndexOptions {
-                max_bytes: 128_000,
+                max_size_percent: 3,
                 max_occurrence_percent: 20,
             }),
         );
         let serialized = serde_json::to_value(&with_trigrams).unwrap();
         assert_eq!(
             serialized["indexing"]["sstable_trigram_index"],
-            serde_json::json!({ "max_bytes": 128_000, "max_occurrence_percent": 20 })
+            serde_json::json!({ "max_size_percent": 3, "max_occurrence_percent": 20 })
         );
         let deserialized: TextOptions = serde_json::from_value(serialized).unwrap();
         assert_eq!(deserialized, with_trigrams);

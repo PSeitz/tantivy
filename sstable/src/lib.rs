@@ -261,7 +261,7 @@ where
     /// Enables building a trigram block index using caller-supplied per-trigram counts indexed by
     /// [`trigram_to_id`] (length [`NUM_TRIGRAMS`]).
     ///
-    /// Trigrams with higher counts are kept first when limited by `options.max_bytes`.
+    /// Trigrams with higher counts are kept first when limited by `options.max_size_percent`.
     /// Must be called before inserting any keys.
     pub fn enable_trigram_index(
         &mut self,
@@ -388,9 +388,10 @@ where
         let fst_len: u64 = self.index_builder.serialize(&mut wrt)?;
         wrt.write_all(&fst_len.to_le_bytes())?;
 
+        let sstable_num_bytes = wrt.written_bytes();
         let trigram_sections = self
             .trigram_index_builder
-            .map(TrigramBlockIndexBuilder::finish)
+            .map(|builder| builder.finish(sstable_num_bytes))
             .transpose()?
             .flatten();
         let version = if let Some((trigram_index_bytes, trigram_counts_bytes)) = trigram_sections {
