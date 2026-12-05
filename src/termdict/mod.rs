@@ -161,14 +161,16 @@ impl TermDictionary {
     }
 
     /// Asynchronously resolves candidate SSTable block IDs from the trigram block index for
-    /// `required_substrings`, returning `None` when no stored trigram applies.
+    /// `required_substrings`, returning `None` when no stored trigram applies or the FST already
+    /// narrows to few enough blocks.
     #[cfg(feature = "quickwit")]
     pub(crate) async fn trigram_candidate_block_ids_async(
         &self,
+        automaton: &impl Automaton,
         required_substrings: &[impl AsRef<[u8]>],
     ) -> io::Result<Option<Vec<u32>>> {
         self.0
-            .trigram_candidate_block_ids_async(required_substrings)
+            .trigram_candidate_block_ids_async(.., automaton, required_substrings)
             .await
     }
 

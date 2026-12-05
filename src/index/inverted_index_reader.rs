@@ -641,7 +641,7 @@ impl InvertedIndexReader {
         const TARGET_BYTES_PER_CPU_TASK: usize = 1024 * 1024;
         let candidate_block_ids = self
             .termdict
-            .trigram_candidate_block_ids_async(required_substrings)
+            .trigram_candidate_block_ids_async(&automaton, required_substrings)
             .await?;
         if candidate_block_ids.as_deref() == Some(&[]) {
             return Ok(BitSet::with_max_value(max_doc));

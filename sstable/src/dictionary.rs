@@ -105,21 +105,40 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
 
     fn trigram_index_slice_for(
         &self,
+        key_range: impl RangeBounds<[u8]>,
+        automaton: &impl Automaton,
         required_substrings: &[impl AsRef<[u8]>],
     ) -> Option<&FileSlice> {
-        self.trigram_index_slice
+        let slice = self
+            .trigram_index_slice
             .as_ref()
-            .filter(|_| trigram_index::contains_trigram(required_substrings))
+            .filter(|_| trigram_index::contains_trigram(required_substrings))?;
+        let block_range = self.block_range(key_range);
+        let (mut num_blocks, mut total_bytes) = (0usize, 0usize);
+        for (block_id, block) in self.sstable_index.get_block_for_automaton(automaton) {
+            if !block_range.contains(&block_id) {
+                continue;
+            }
+            num_blocks += 1;
+            total_bytes += block.byte_range.len();
+            if num_blocks > 1 && total_bytes > slice.len() {
+                return Some(slice);
+            }
+        }
+        None
     }
 
     /// Asynchronously reads the trigram block index and returns the sorted SSTable block IDs
     /// containing every stored trigram across `required_substrings`, or `None` when no stored
-    /// trigram applies.
+    /// trigram applies or the FST already narrows to few enough blocks.
     pub async fn trigram_candidate_block_ids_async(
         &self,
+        key_range: impl RangeBounds<[u8]>,
+        automaton: &impl Automaton,
         required_substrings: &[impl AsRef<[u8]>],
     ) -> io::Result<Option<Vec<u32>>> {
-        let Some(slice) = self.trigram_index_slice_for(required_substrings) else {
+        let Some(slice) = self.trigram_index_slice_for(key_range, automaton, required_substrings)
+        else {
             return Ok(None);
         };
         let bytes = slice.read_bytes_async().await?;
@@ -135,7 +154,11 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
         merge_holes_under_bytes: usize,
     ) -> io::Result<DeltaReader<TSSTable::ValueReader>> {
         let candidate_block_ids = self
-            .trigram_candidate_block_ids_async(required_substrings)
+            .trigram_candidate_block_ids_async(
+                (key_range.start_bound(), key_range.end_bound()),
+                automaton,
+                required_substrings,
+            )
             .await?;
         if candidate_block_ids.as_deref() == Some(&[]) {
             return Ok(DeltaReader::empty());
@@ -176,7 +199,11 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
         automaton: &impl Automaton,
         required_substrings: &[impl AsRef<[u8]>],
     ) -> io::Result<DeltaReader<TSSTable::ValueReader>> {
-        let candidate_block_ids = match self.trigram_index_slice_for(required_substrings) {
+        let candidate_block_ids = match self.trigram_index_slice_for(
+            (key_range.start_bound(), key_range.end_bound()),
+            automaton,
+            required_substrings,
+        ) {
             Some(slice) => {
                 let bytes = slice.read_bytes()?;
                 TrigramBlockIndex::open(&bytes)?.candidate_block_ids(required_substrings)?
@@ -301,13 +328,7 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
         self.sstable_slice.slice((start_bound, end_bound))
     }
 
-    fn get_block_iterator_for_range_and_automaton<'a>(
-        &'a self,
-        key_range: impl RangeBounds<[u8]>,
-        automaton: &'a impl Automaton,
-        candidate_block_ids: Option<&'a [u32]>,
-        merge_holes_under_bytes: usize,
-    ) -> impl Iterator<Item = BlockAddr> + 'a {
+    fn block_range(&self, key_range: impl RangeBounds<[u8]>) -> std::ops::RangeInclusive<u64> {
         let lower_bound = match key_range.start_bound() {
             Bound::Included(key) | Bound::Excluded(key) => {
                 self.sstable_index.locate_with_key(key).unwrap_or(u64::MAX)
@@ -321,7 +342,17 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
             }
             Bound::Unbounded => u64::MAX,
         };
-        let block_range = lower_bound..=upper_bound;
+        lower_bound..=upper_bound
+    }
+
+    fn get_block_iterator_for_range_and_automaton<'a>(
+        &'a self,
+        key_range: impl RangeBounds<[u8]>,
+        automaton: &'a impl Automaton,
+        candidate_block_ids: Option<&'a [u32]>,
+        merge_holes_under_bytes: usize,
+    ) -> impl Iterator<Item = BlockAddr> + 'a {
+        let block_range = self.block_range(key_range);
         self.sstable_index
             .get_block_for_automaton(automaton)
             .filter(move |(block_id, _)| {

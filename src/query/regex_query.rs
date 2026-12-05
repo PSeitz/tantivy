@@ -310,7 +310,7 @@ mod test {
         };
 
         let trigram_opts = SSTableTrigramIndexOptions {
-            max_bytes: 64_000,
+            max_size_percent: 100,
             max_occurrence_percent: 25,
         };
         let mut schema_builder = Schema::builder();
@@ -423,9 +423,10 @@ mod test {
         }
 
         let datadog_candidates = futures::executor::block_on(
-            inv_idx
-                .terms()
-                .trigram_candidate_block_ids_async(&extract_required_substrings(".*datadog.*")),
+            inv_idx.terms().trigram_candidate_block_ids_async(
+                &tantivy_fst::automaton::AlwaysMatch,
+                &extract_required_substrings(".*datadog.*"),
+            ),
         )?;
         assert_eq!(datadog_candidates.as_deref().map(<[u32]>::len), Some(1));
         Ok(())
